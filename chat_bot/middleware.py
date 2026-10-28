@@ -1,0 +1,85 @@
+import requests
+import traceback
+from datetime import datetime
+from .config import base_url
+
+
+class RequestAuditMiddleware:
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    def __call__(self, request):
+
+        if "CB_InsertLogRequestAudit" in request.path:
+            return self.get_response(request)
+
+        request_time = datetime.utcnow()
+        error = None
+        response_body = None
+        status_code = None
+
+        try:
+            response = self.get_response(request)
+            status_code = response.status_code
+
+            try:
+                response_body = response.content.decode("utf-8")
+            except Exception:
+                response_body = None
+
+        except Exception as ex:
+            status_code = 500
+            error = str(ex)
+            response_body = traceback.format_exc()
+            raise
+
+        finally:
+            self.send_audit_log(
+                request,
+                request_time,
+                response_body,
+                status_code,
+                error
+            )
+
+        return response
+
+    def send_audit_log(self, request, request_time, response_body, status_code, error):
+        try:
+            client_ip = request.META.get("HTTP_X_FORWARDED_FOR")
+            if client_ip:
+                client_ip = client_ip.split(",")[0]
+
+            payload = {
+                "IP": request.META.get("REMOTE_ADDR"),
+                "clientIP": client_ip,
+                "RequestDateTime": request_time.isoformat(),
+                "Request": request.path,
+                "RequestParameters": (
+                    request.body.decode("utf-8")
+                    if request.body else None
+                ),
+                "ResponseDateTime": datetime.utcnow().isoformat(),
+                "Response": response_body,
+                "ResponseCode": str(status_code),
+                "AccountID": request.META.get("HTTP_ACCOUNT_ID"),
+                "Error": error
+            }
+
+            headers = {
+                "Content-Type": "application/json"
+            }
+
+            audit_log_url = f"{base_url}api/Evaa/CB_InsertLogRequestAudit"
+
+            response = requests.post(
+                audit_log_url,
+                json=payload,
+                headers=headers,
+                timeout=30
+            )
+
+            print("Audit Log API called | Status:", response.status_code)
+
+        except Exception as e:
+            print("❌ Audit log API failed:", str(e))

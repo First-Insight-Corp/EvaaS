@@ -1,0 +1,394 @@
+from pathlib import Path
+import sys
+import os
+from datetime import timedelta
+from pathlib import Path
+from dotenv import load_dotenv
+BASE_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(BASE_DIR / ".env")
+
+sys.path.append(os.path.join(BASE_DIR, 'chat_bot'))
+
+# import sentry_sdk
+# from sentry_sdk.integrations.django import DjangoIntegration
+
+# Sentry SDK Initialization
+# sentry_sdk.init(
+#     dsn="https://d1d7dad87fea353d1efddce8ad4436e6@o4509308648488960.ingest.us.sentry.io/4509308725166080",
+#     integrations=[DjangoIntegration()],
+#     traces_sample_rate=1.0,
+#     send_default_pii=True,
+#     debug=True,  # Optional: shows SDK logs
+# )
+
+# Build paths inside the project
+BASE_DIR = Path(__file__).resolve().parent.parent
+
+SECRET_KEY = os.getenv("DJANGO_SECRET_KEY", "django-insecure-dev-only")
+DEBUG = False
+ALLOWED_HOSTS = ['*']
+X_FRAME_OPTIONS = 'ALLOWALL'
+
+# Installed apps
+INSTALLED_APPS = [
+    "scout_apm.django",
+    "django.contrib.admin",
+    "django.contrib.auth",
+    "django.contrib.contenttypes",
+    "django.contrib.sessions",
+    "django.contrib.messages",
+    "django.contrib.staticfiles",
+    "chat_bot",
+    'rest_framework',
+    'corsheaders',
+    'rest_framework.authtoken',
+    'rest_framework_simplejwt',
+    'django_redis',
+]
+
+# Middleware Stack (Scout + Sentry ready)
+# MIDDLEWARE = [
+#     'whitenoise.middleware.WhiteNoiseMiddleware',
+#     'django.middleware.security.SecurityMiddleware',
+#     # 'django.contrib.sessions.middleware.SessionMiddleware',
+#     'django.contrib.sessions.middleware.Session_engine',
+#     'corsheaders.middleware.CorsMiddleware',  # Must be above CommonMiddleware
+#     'django.middleware.common.CommonMiddleware',
+
+#     "scout_apm.django.middleware.MiddlewareTimingMiddleware",  # Scout first timing middleware
+
+#     'django.middleware.csrf.CsrfViewMiddleware',
+#     'django.contrib.auth.middleware.AuthenticationMiddleware',
+#     'django.contrib.messages.middleware.MessageMiddleware',
+
+#     "scout_apm.django.middleware.ViewTimingMiddleware",  # Scout view timing middleware
+
+#     'django.middleware.clickjacking.XFrameOptionsMiddleware',
+# ]
+
+MIDDLEWARE = [
+    'whitenoise.middleware.WhiteNoiseMiddleware',
+    'django.middleware.security.SecurityMiddleware', 
+    'corsheaders.middleware.CorsMiddleware',
+    'django.middleware.common.CommonMiddleware',
+    "scout_apm.django.middleware.MiddlewareTimingMiddleware",
+    'django.middleware.csrf.CsrfViewMiddleware',
+    'django.contrib.sessions.middleware.SessionMiddleware',
+    'django.contrib.auth.middleware.AuthenticationMiddleware',
+    'django.contrib.messages.middleware.MessageMiddleware',
+    "scout_apm.django.middleware.ViewTimingMiddleware",
+    'django.middleware.clickjacking.XFrameOptionsMiddleware',
+    'chat_bot.middleware.RequestAuditMiddleware',
+]
+
+ROOT_URLCONF = "healthcare_chatbot.urls"
+
+TEMPLATES = [
+    {
+        "BACKEND": "django.template.backends.django.DjangoTemplates",
+        "DIRS": [BASE_DIR / "templates"],
+        "APP_DIRS": True,
+        "OPTIONS": {
+            "context_processors": [
+                "django.template.context_processors.debug",
+                "django.template.context_processors.request",
+                "django.contrib.auth.context_processors.auth",
+                "django.contrib.messages.context_processors.messages",
+            ],
+        },
+    },
+]
+
+WSGI_APPLICATION = "healthcare_chatbot.wsgi.application"
+
+# Database
+DATABASES = {
+    "default": {
+        "ENGINE": "django.db.backends.sqlite3",
+        "NAME": BASE_DIR / "db.sqlite3",
+    }
+}
+
+# Password validation
+AUTH_PASSWORD_VALIDATORS = [
+    {"NAME": "django.contrib.auth.password_validation.UserAttributeSimilarityValidator"},
+    {"NAME": "django.contrib.auth.password_validation.MinimumLengthValidator"},
+    {"NAME": "django.contrib.auth.password_validation.CommonPasswordValidator"},
+    {"NAME": "django.contrib.auth.password_validation.NumericPasswordValidator"},
+]
+
+# Internationalization
+LANGUAGE_CODE = "en-us"
+TIME_ZONE = "UTC"
+USE_I18N = True
+USE_TZ = True
+
+# Static files
+STATIC_URL = "/static/"
+STATICFILES_DIRS = [BASE_DIR / "static"]
+STATIC_ROOT = BASE_DIR / "staticfiles"
+
+# Default primary key type
+DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+
+# Session Settings
+# SESSION_ENGINE = 'django.contrib.sessions.backends.db'
+
+SESSION_ENGINE = 'django.contrib.sessions.backends.cache'
+SESSION_CACHE_ALIAS = 'default'
+
+SESSION_COOKIE_NAME = 'chatbot_session'
+SESSION_COOKIE_SAMESITE = 'None'
+SESSION_COOKIE_SECURE = True
+SESSION_COOKIE_HTTPONLY = True
+SESSION_COOKIE_AGE = 60 * 60  # 4 minutes for testing
+SESSION_EXPIRE_AT_BROWSER_CLOSE = False
+
+# CSRF Settings
+CSRF_COOKIE_SAMESITE = 'None'
+CSRF_COOKIE_SECURE = True
+
+# CORS
+CORS_ALLOW_CREDENTIALS = True
+CORS_ALLOW_ALL_ORIGINS = True
+
+# DRF Settings
+# REST_FRAMEWORK = {
+#     'DEFAULT_AUTHENTICATION_CLASSES': (
+#         'rest_framework.authentication.SessionAuthentication',
+#         'rest_framework.authentication.TokenAuthentication',
+#         'chat_bot.custom_jwt_authentication.CustomJWTAuthentication',
+#     ),
+#     'DEFAULT_PERMISSION_CLASSES': (
+#         'rest_framework.permissions.IsAuthenticatedOrReadOnly',
+#     )
+# }
+
+
+# CACHES = {
+#     "default": {
+#         "BACKEND": "django_redis.cache.RedisCache",
+#         "LOCATION": "redis://127.0.0.1:6379/10",  # Update with your Redis URL
+#         "OPTIONS": {
+#             "CLIENT_CLASS": "django_redis.client.DefaultClient",
+#         }
+#     }
+# }
+
+
+
+
+
+CACHES = {
+    "default": {
+        "BACKEND": "django_redis.cache.RedisCache",
+        "LOCATION": "rediss://DMTRedis.redis.cache.windows.net:6380/10",
+        "OPTIONS": {
+            "CLIENT_CLASS": "django_redis.client.DefaultClient",
+            "PASSWORD": os.getenv("REDIS_PASSWORD", ""),
+            "SSL": True,
+        }
+    }
+}
+
+
+
+
+
+
+REST_FRAMEWORK = {
+    'DEFAULT_AUTHENTICATION_CLASSES': (
+        'rest_framework_simplejwt.authentication.JWTAuthentication',
+    ),
+    'DEFAULT_PERMISSION_CLASSES': (
+        'rest_framework.permissions.IsAuthenticated',  # or use @permission_classes
+    ),
+}
+
+JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY", "")
+
+
+# SIMPLE_JWT = {
+#     "ALGORITHM": "HS256",                      # Default
+#     "SIGNING_KEY": JWT_SECRET_KEY,                 # Used to sign the token
+
+# }
+
+SIMPLE_JWT = {
+    "ALGORITHM": "HS256",
+    "SIGNING_KEY": JWT_SECRET_KEY,
+    "ACCESS_TOKEN_LIFETIME": timedelta(minutes=300),
+    "REFRESH_TOKEN_LIFETIME": timedelta(days=1),
+    "AUTH_HEADER_TYPES": ("Bearer",),
+    "AUTH_TOKEN_CLASSES": ("rest_framework_simplejwt.tokens.AccessToken",),
+}
+
+
+
+# CORS_ALLOW_HEADERS = list(default_headers) + [
+#     'authorization',
+#     'content-type',
+# ]
+
+# ScoutAPM Settings
+SCOUT_MONITOR = True
+SCOUT_KEY = "NmTuAhupUPN1aLK7Tmgj"
+SCOUT_NAME = "EVAA"
+    
+    
+    
+
+# #======================================================================================
+
+# from pathlib import Path
+# import sys
+# import os
+# from pathlib import Path
+# BASE_DIR = Path(__file__).resolve().parent.parent
+
+# # ... previous imports unchanged
+# BASE_DIR = Path(__file__).resolve().parent.parent
+# sys.path.append(os.path.join(BASE_DIR, 'chat_bot'))
+
+# # --- your SECRET_KEY, DEBUG, ALLOWED_HOSTS etc. ---
+
+# INSTALLED_APPS = [
+#     "scout_apm.django",
+#     "django.contrib.admin",
+#     "django.contrib.auth",
+#     "django.contrib.contenttypes",
+#     "django.contrib.sessions",
+#     "django.contrib.messages",
+#     "django.contrib.staticfiles",
+#     "chat_bot",
+#     "rest_framework",
+#     "corsheaders",
+#     "rest_framework.authtoken",
+#     "rest_framework_simplejwt",
+#     "django_redis",  # ✅ required for Redis backend
+# ]
+
+# MIDDLEWARE = [
+#     'whitenoise.middleware.WhiteNoiseMiddleware',
+#     'django.middleware.security.SecurityMiddleware',
+#     'chat_bot.middleware.cookieless_session_middleware.CookielessSessionMiddleware',  # New cookieless middleware
+#     'corsheaders.middleware.CorsMiddleware',
+#     'django.middleware.common.CommonMiddleware',
+#     "scout_apm.django.middleware.MiddlewareTimingMiddleware",
+#     'django.middleware.csrf.CsrfViewMiddleware',
+#     'django.contrib.sessions.middleware.SessionMiddleware',  # Keep for compatibility
+#     'django.contrib.auth.middleware.AuthenticationMiddleware',
+#     'django.contrib.messages.middleware.MessageMiddleware',
+#     "scout_apm.django.middleware.ViewTimingMiddleware",
+#     'django.middleware.clickjacking.XFrameOptionsMiddleware',
+# ]
+
+
+# TEMPLATES = [
+#     {
+#         "BACKEND": "django.template.backends.django.DjangoTemplates",
+#         "DIRS": [BASE_DIR / "templates"],
+#         "APP_DIRS": True,
+#         "OPTIONS": {
+#             "context_processors": [
+#                 "django.template.context_processors.debug",
+#                 "django.template.context_processors.request",
+#                 "django.contrib.auth.context_processors.auth",
+#                 "django.contrib.messages.context_processors.messages",
+#             ],
+#         },
+#     },
+# ]
+
+
+# # ======================= ✅ SESSION SETTINGS WITH REDIS =======================
+
+# SESSION_ENGINE = 'django.contrib.sessions.backends.cache'
+# SESSION_CACHE_ALIAS = 'default'
+
+# SESSION_COOKIE_NAME = 'chatbot_session'
+# SESSION_COOKIE_SAMESITE = 'None'
+# SESSION_COOKIE_SECURE = True
+# SESSION_COOKIE_HTTPONLY = True
+# SESSION_COOKIE_AGE = 1800  # 30 minutes
+# SESSION_EXPIRE_AT_BROWSER_CLOSE = True
+
+# # ======================= ✅ CORS & CSRF SETTINGS FOR CROSS-DOMAIN IFRAME SUPPORT =======================
+
+# # CORS Settings
+# CORS_ALLOW_CREDENTIALS = True
+# CORS_ALLOW_ALL_ORIGINS = True
+
+# # Specific origins for cross-domain iframe support
+# CORS_ALLOWED_ORIGINS = [
+#     "https://brunetpinecone.eyeclinic.ai",
+# ]
+
+# # CSRF Settings for cross-domain requests
+# CSRF_TRUSTED_ORIGINS = [
+#     "https://brunetpinecone.eyeclinic.ai",
+# ]
+
+# # CSRF Cookie settings for cross-domain support
+# CSRF_COOKIE_SAMESITE = 'None'
+# CSRF_COOKIE_SECURE = True
+
+# # ======================= ✅ REDIS CACHE SETTINGS =======================
+
+# CACHES = {
+#     "default": {
+#         "BACKEND": "django_redis.cache.RedisCache",
+#         "LOCATION": "rediss://DMTRedis.redis.cache.windows.net:6380/10",
+#         "OPTIONS": {
+#             "CLIENT_CLASS": "django_redis.client.DefaultClient",
+#             "PASSWORD": os.getenv("REDIS_PASSWORD", ""),
+#             "SSL": True,
+#         }
+#     }
+# }
+
+# # ======================= REST, JWT, STATIC, ETC (unchanged) =======================
+
+# REST_FRAMEWORK = {
+#     'DEFAULT_AUTHENTICATION_CLASSES': (
+#         'rest_framework_simplejwt.authentication.JWTAuthentication',
+#     ),
+#     'DEFAULT_PERMISSION_CLASSES': (
+#         'rest_framework.permissions.IsAuthenticated',
+#     ),
+# }
+
+# DATABASES = {
+#     "default": {
+#         "ENGINE": "django.db.backends.sqlite3",
+#         "NAME": BASE_DIR / "db.sqlite3",
+#     }
+# }
+
+
+# SIMPLE_JWT = {
+#     "ALGORITHM": "HS256",
+#     "SIGNING_KEY": JWT_SECRET_KEY,
+# }
+
+# STATIC_URL = "/static/"
+# STATICFILES_DIRS = [BASE_DIR / "static"]
+# STATIC_ROOT = BASE_DIR / "staticfiles"
+
+# SECRET_KEY = os.getenv("DJANGO_SECRET_KEY", "")
+
+# JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY", "")
+
+# SCOUT_MONITOR = True
+# SCOUT_KEY = "NmTuAhupUPN1aLK7Tmgj"
+# SCOUT_NAME = "EVAA"
+# ALLOWED_HOSTS = ['*']
+# ROOT_URLCONF = "healthcare_chatbot.urls"
+
+# # ======================= ✅ IFRAME COMPATIBILITY SETTINGS =======================
+
+# # Allow the application to be embedded in iframes from any origin
+# X_FRAME_OPTIONS = 'ALLOWALL'
+
+# # Additional security headers for iframe compatibility
+# SECURE_CROSS_ORIGIN_OPENER_POLICY = None

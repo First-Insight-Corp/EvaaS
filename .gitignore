@@ -1,0 +1,44 @@
+# Virtual environments
+.venv/
+evaas_env/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# Secrets and local config
+.env
+newrelic.ini
+
+# Local backups that contain old credentials
+chat_bot/Junk Code/
+chat_bot/Helper/llm_interface_8_5_v2.py
+chat_bot/Helper/llm_interface_8_5_backup.py
+chat_bot/Helper/llm_interface_bkp_23_july.py
+healthcare_chatbot/settings_bkp_25_july.py
+chat_bot/views_bkp.py
+chat_bot/views_bkp_2_7.py
+chat_bot/views_bkp_34.py
+chat_bot/views_latest1.py
+chat_bot/views_new.py
+
+# Django
+db.sqlite3
+*.sqlite3
+staticfiles/
+
+# Logs
+logs/
+*.log
+
+# Node
+node_modules/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
