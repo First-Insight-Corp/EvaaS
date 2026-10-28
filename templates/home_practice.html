@@ -1,0 +1,64 @@
+{% extends "index.html" %}
+{% load static %}
+
+{% block title %}Practice {{practice_id}}{% endblock %}
+{% block heading %} Practice {{practice_id}}{% endblock %}
+{% block body %}
+
+<!--begin::Content-->
+<div class="flex-lg-row-fluid ms-lg-7 ms-xl-10 mt-10" style="max-height: 70vh; max-width: 90vw;">
+  <!--begin::Messenger-->
+  <div class="card" id="kt_chat_messenger">
+    <!-- ... existing content ... -->
+    <input hidden id="browser_context" value="{{ request.GET.browser_context|default_if_none:'' }}">
+    <input hidden id="website_id" value="{{ practice_id }}">
+    <!-- ... rest of the existing content ... -->
+    <script type="text/javascript">
+      // Configure browser context with values from backend
+      window.browserContextConfig = {
+        sessionTimeoutMs: {{ session_timeout_ms|default:240000 }}, // Default 4 minutes
+        iframeRefreshWindowMs: {{ iframe_refresh_window_ms|default:300000 }} // Default 5 minutes
+      };
+    </script>
+    <script type="text/javascript" src="{% static 'js/browser_context.js' %}"></script>
+    <script type="text/javascript">
+      $(document).ready(function () {
+        // Modify the send_message function to include browser context
+        function send_message(){
+          var message = $('#chatbox').val();
+          var session_uuid = $('#session_uuid').val();
+          var browser_context = $('#browser_context').val() ||
+                               (typeof getBrowserContext === 'function' ? getBrowserContext() : '') ||
+                               sessionStorage.getItem('browserContext');
+          
+          if (message.trim() !== '') {
+            // ... existing code ...
+            
+            $.ajax({
+              type: 'POST',
+              url: '/chatbot_view',
+              headers: {
+                'X-CSRFToken': csrftoken
+              },
+              data: JSON.stringify({
+                  input: message,
+                  session_id: session_uuid,
+                  practice: 'practice{{practice_id}}',
+                  browser_context: browser_context,
+                  website_id: $('#website_id').val()
+              }),
+              contentType: 'application/json; charset=utf-8',
+              dataType: 'json',
+              // ... rest of the existing success/error handling ...
+            });
+          }
+        }
+        
+        // ... rest of the existing script ...
+      });
+    </script>
+  </div>
+  <!--end::Messenger-->
+</div>
+<!--end::Content-->
+{% endblock %}
