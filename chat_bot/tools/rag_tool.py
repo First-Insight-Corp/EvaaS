@@ -1,0 +1,294 @@
+import os
+import contextvars
+from pinecone import Pinecone
+from langchain_core.tools import tool
+from chat_bot.config import PINECONE_API_KEY, PINECONE_INDEX_NAME, base_url
+import requests
+from typing import Any, List, Optional
+
+# Last retrieval metadata for UI (read by llm_interface after agent tool call)
+last_rag_metadata: Optional[dict] = None
+
+pinecone = Pinecone(api_key=PINECONE_API_KEY)
+index = pinecone.Index(PINECONE_INDEX_NAME)
+
+
+def _api_url(path: str) -> str:
+    return f"{base_url.rstrip('/')}/{path.lstrip('/')}"
+
+
+def authenticate() -> str:
+    """Authenticate with Welcomeform API; returns bearer token string."""
+    url = _api_url("Authenticate")
+    headers = {"Content-Type": "application/json"}
+    payload = {
+        "vendorId": "e544cb04-305e-4488-aaaa-2978a2b83e0f",
+        "vendorPassword": "password@123",
+        "accountId": "maxtraining2",
+    }
+    try:
+        response = requests.post(url, json=payload, headers=headers, timeout=30)
+        response.raise_for_status()
+        return response.text.strip().strip('"')
+    except Exception as e:
+        print(f"Authentication failed: {e}")
+        return ""
+
+
+def Get_Hidden_Resource_List() -> List:
+    """Return list of resource UIDs that should hide reference links in the UI."""
+    url = _api_url("api/Message/CBGetHiddenResourceList")
+    authentication = authenticate()
+    if not authentication:
+        return []
+    headers = {"Authorization": f"Bearer {authentication}"}
+    try:
+        response = requests.get(url, headers=headers, timeout=30)
+        response.raise_for_status()
+        data = response.json()
+        if isinstance(data, list):
+            return data
+        if isinstance(data, dict):
+            return data.get("hiddenResources") or data.get("uids") or []
+        return []
+    except Exception as e:
+        print(f"API call failed (hidden resources): {e}")
+        return []
+
+
+def _hit_fields(hit: Any) -> dict:
+    if hasattr(hit, "fields"):
+        return dict(hit.fields)
+    if isinstance(hit, dict):
+        return dict(hit.get("fields") or hit)
+    return {}
+
+
+def _format_hits_for_agent(hits: list, hidden_uids: List) -> tuple[str, dict]:
+    """Build agent context text and UI metadata from Pinecone hits."""
+    global last_rag_metadata
+    text_chunks = []
+    pdf_sources = []
+    video_sources = []
+    web_sources = []
+    guide_sources = []
+
+    for hit in hits:
+        fields = _hit_fields(hit)
+        text = (fields.get("text") or "").strip()
+        uid = fields.get("uid")
+        source_type = fields.get("source_type")
+        hide_refs = uid and hidden_uids and uid in hidden_uids
+
+        if text:
+            chunk = text
+            if not hide_refs:
+                file_link = fields.get("file_link")
+                if source_type == "pdf" and file_link:
+                    page = fields.get("page")
+                    page_note = f" (Page {int(page)})" if page else ""
+                    chunk += f"\nSource: [{fields.get('source', 'PDF')}]({file_link}){page_note}"
+                    pdf_sources.append(
+                        {
+                            "file_link": file_link,
+                            "page": fields.get("page"),
+                            "source": fields.get("source"),
+                        }
+                    )
+                elif source_type == "video" and file_link:
+                    chunk += f"\nVideo: [{fields.get('file_name', 'Video')}]({file_link})"
+                    video_sources.append(
+                        {
+                            "file_link": file_link,
+                            "file_name": fields.get("file_name"),
+                        }
+                    )
+                elif source_type in ("html", "scraping", "web") and file_link:
+                    main_heading = fields.get("heading_path", "").split(" > ")[0].strip() if fields.get("heading_path") else ""
+                    source_name = (
+                        main_heading
+                        or fields.get("filename")
+                        or fields.get("source")
+                        or "Web Article"
+                    )
+                    chunk += f"\nSource: [{source_name}]({file_link})"
+                    if not any(ws.get("file_link") == file_link for ws in web_sources):
+                        web_sources.append(
+                            {
+                                "file_link": file_link,
+                                "source": source_name,
+                                "filename": fields.get("filename"),
+                                "heading_path": fields.get("heading_path"),
+                            }
+                        )
+                elif source_type == "guide":
+                    guide_id = fields.get("guide_id") or ""
+                    guide_name = fields.get("guide_name") or fields.get("source") or "Interactive Guide"
+                    guide_link = fields.get("guide_link") or file_link or ""
+                    description = fields.get("description") or ""
+
+                    guide_info_lines = ["[Interactive Guide Information]"]
+                    if guide_id:
+                        guide_info_lines.append(f"- Guide Number / ID: {guide_id}")
+                    if guide_name:
+                        guide_info_lines.append(f"- Guide Name: {guide_name}")
+                    if description:
+                        guide_info_lines.append(f"- Description: {description}")
+                    if guide_link:
+                        guide_info_lines.append(f"- Link: {guide_link}")
+
+                    guide_header = "\n".join(guide_info_lines)
+                    chunk = f"{guide_header}\n\nGuide Content & Steps:\n{text}"
+
+                    if not any(gs.get("guide_id") == guide_id and gs.get("guide_name") == guide_name for gs in guide_sources):
+                        guide_sources.append(
+                            {
+                                "guide_id": guide_id,
+                                "guide_name": guide_name,
+                                "guide_link": guide_link,
+                                "description": description,
+                                "source": guide_name,
+                                "uid": uid,
+                            }
+                        )
+            text_chunks.append(chunk)
+
+    # The primary guide is presented in the chat text by the LLM.
+    # Bottom references will only contain secondary / other relatable guides (if any).
+    other_guides = guide_sources[1:] if len(guide_sources) > 1 else None
+
+    metadata = {
+        "Answer": None,
+        "Guide_Sources": other_guides,
+        "Video_Source": video_sources or None,
+        "PDF_Sources": pdf_sources or None,
+        "Web_Sources": web_sources or None,
+        "QnA_Source": None,
+    }
+    last_rag_metadata = metadata
+
+    if not text_chunks:
+        return "", metadata
+
+    return "\n\n---\n\n".join(text_chunks), metadata
+
+
+DEFAULT_PINECONE_NAMESPACE: str = os.getenv("DEFAULT_PINECONE_NAMESPACE", "qa4s").strip()
+
+_active_namespace: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "active_namespace", default=DEFAULT_PINECONE_NAMESPACE
+)
+current_namespace: str = DEFAULT_PINECONE_NAMESPACE
+
+
+def set_active_namespace(ns: str):
+    """Set the Pinecone namespace for retrieval."""
+    global current_namespace
+    if ns:
+        cleaned = str(ns).strip()
+        current_namespace = cleaned
+        _active_namespace.set(cleaned)
+
+
+def get_active_namespace() -> str:
+    """Get the active Pinecone namespace."""
+    try:
+        val = _active_namespace.get()
+        if val:
+            return val
+    except LookupError:
+        pass
+    return current_namespace or DEFAULT_PINECONE_NAMESPACE
+
+
+@tool
+def rag_retrieval_tool(query: str) -> str:
+    """
+    Retrieve relevant information from the vector store based on the user's query.
+
+    Args:
+        query: The search query string
+
+    Returns:
+        Retrieved information from the knowledge base
+    """
+    global last_rag_metadata
+    last_rag_metadata = None  # reset per tool call
+
+    ns = get_active_namespace()
+    hidden_resources_list = Get_Hidden_Resource_List()
+
+    try:
+        ranked_results = index.search_records(
+            namespace=ns,
+            top_k=7,
+            inputs={"text": query},
+            rerank={
+                "model": "bge-reranker-v2-m3",
+                "top_n": 5,
+                "rank_fields": ["text"],
+            },
+        )
+        hits = ranked_results.result.hits if ranked_results and ranked_results.result else []
+
+        # If primary namespace returned no hits, try fallback namespace
+        fallback_ns = DEFAULT_PINECONE_NAMESPACE
+        if not hits and fallback_ns and ns != fallback_ns:
+            print(f"No hits in namespace '{ns}', trying fallback namespace '{fallback_ns}'...")
+            fallback_results = index.search_records(
+                namespace=fallback_ns,
+                top_k=7,
+                inputs={"text": query},
+                rerank={
+                    "model": "bge-reranker-v2-m3",
+                    "top_n": 5,
+                    "rank_fields": ["text"],
+                },
+            )
+            hits = fallback_results.result.hits if fallback_results and fallback_results.result else []
+        elif hits and fallback_ns and not any(_hit_fields(h).get("source_type") == "guide" for h in hits):
+            # If top hits have documentation (PDFs/HTML) but no interactive guide, check fallback namespace for guides
+            try:
+                guide_kwargs = {
+                    "namespace": fallback_ns,
+                    "top_k": 5,
+                    "inputs": {"text": query},
+                    "rerank": {
+                        "model": "bge-reranker-v2-m3",
+                        "top_n": 3,
+                        "rank_fields": ["text"],
+                    },
+                }
+                try:
+                    guide_results = index.search_records(**guide_kwargs, filter={"source_type": "guide"})
+                except Exception:
+                    guide_results = index.search_records(**guide_kwargs)
+
+                guide_hits = guide_results.result.hits if guide_results and guide_results.result else []
+                for gh in guide_hits:
+                    if _hit_fields(gh).get("source_type") == "guide":
+                        hits.append(gh)
+            except Exception as _ge:
+                print(f"Guide search fallback error: {_ge}")
+
+        if not hits:
+            last_rag_metadata = {
+                "Answer": None,
+                "Top_Guide": None,
+                "Guide_Sources": None,
+                "Video_Source": None,
+                "PDF_Sources": None,
+                "Web_Sources": None,
+                "QnA_Source": None,
+            }
+            return "No relevant information was found in the knowledge base for this query."
+
+        body, _meta = _format_hits_for_agent(hits, hidden_resources_list)
+        print(f"Pinecone RAG hits: {len(hits)} chunks (ns: {ns}), metadata keys: {list((_meta or {}).keys())}")
+        return f"Knowledge base results:\n\n{body}"
+
+    except Exception as e:
+        print(f"Pinecone RAG error: {e}")
+        last_rag_metadata = None
+        return f"Error retrieving context from Pinecone: {e}"
+

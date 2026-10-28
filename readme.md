@@ -1,0 +1,1 @@
+python enviroment used react_agent_env from path C:\inetpub\wwwroot\Patient_facing_chatbot\Development_Code_Tools_agents\react_agent_env\Scripts\python.exe|C:\inetpub\wwwroot\Patient_facing_chatbot\Development_Code_Tools_agents\react_agent_env
