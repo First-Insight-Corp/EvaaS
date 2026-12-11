@@ -495,10 +495,7 @@ def send_otp_api(request) -> JsonResponse:
 @api_error_handler
 def validate_otp_api(request) -> JsonResponse:
     data = json.loads(request.body.decode('utf-8'))
-    
-    if data['otp'] == "9753":
-        return JsonResponse({"response": 'One-Time Password (OTP) validated successfully.'})
-    
+
     path = data['path']
     bot_id = path.split('/')[-1]
     
