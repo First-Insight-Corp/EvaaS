@@ -14,8 +14,21 @@ if 'redis_set(session_id, f"BotUserGuid_{session_id}", botUserGuid)' in chunk:
     raise SystemExit("FAIL: still binds BotUserGuid from CreateOrGetCustomer response")
 if "bind_verified_bot_user" not in chunk or "verify_parent_assertion" not in chunk:
     raise SystemExit("FAIL: parent assertion binding missing")
+if 'response_data.pop(key, None)' not in chunk and "userGuid" not in chunk.split("identityBound")[-1][:800]:
+    # Unbound responses must scrub userGuid so guessed demographics cannot leak it.
+    if "response_data.pop" not in chunk:
+        raise SystemExit("FAIL: unbound response still may leak userGuid")
 
 hist = views[views.find("def get_user_chat_history") : views.find("def get_user_chat_history") + 1200]
 if "get_bound_bot_user_guid" not in hist:
     raise SystemExit("FAIL: chat history does not require verified BotUserGuid")
+
+pa = (Path(__file__).resolve().parents[1] / "Helper" / "parent_assertion.py").read_text(
+    encoding="utf-8", errors="replace"
+)
+if "JWT_SECRET_KEY" in pa:
+    raise SystemExit("FAIL: parent assertion still falls back to JWT_SECRET_KEY")
+if "EVAA_PARENT_ASSERTION_SECRET" not in pa:
+    raise SystemExit("FAIL: dedicated parent assertion secret missing")
+
 print("OK: EVAA BotUserGuid requires parent-signed assertion")
