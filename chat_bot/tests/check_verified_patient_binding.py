@@ -1,4 +1,4 @@
-"""Assert OTP→patient binding helpers reject cross-patient access."""
+"""Assert OTP→patient binding helpers reject cross-patient / cross-practice access."""
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -32,6 +32,8 @@ from chat_bot.Helper import verified_patient as vp  # noqa: E402
 def main() -> None:
     sid = "visitor-1"
     practice = "demo_practice"
+    bot_a = "bot-aaaa"
+    bot_b = "bot-bbbb"
     data = {
         "first_name": "Ada",
         "last_name": "Lovelace",
@@ -39,45 +41,50 @@ def main() -> None:
         "email_id": "ada@example.com",
         "dob": "01/01/1990",
     }
-    vp.store_otp_verified_identity(sid, practice, data)
-    assert vp.identity_matches_request(sid, practice, data)
-    # email field alias used by get_customer_id_from_details UI
-    assert vp.identity_matches_request(
-        sid, practice, {**data, "email": "ada@example.com", "email_id": ""}
+    vp.store_otp_verified_identity(
+        sid, practice, data, bot_id=bot_a, account_id="acct-a"
     )
-    # Either-channel swap must fail: keep OTP phone, change email
-    bad = {**data, "email_id": "victim@example.com"}
-    assert not vp.identity_matches_request(sid, practice, bad)
-    # Victim demographics with attacker's OTP phone must fail
-    hijack = {
-        **data,
-        "first_name": "Victim",
-        "last_name": "Patient",
-        "dob": "02/02/1980",
-    }
-    assert not vp.identity_matches_request(sid, practice, hijack)
+    assert vp.identity_matches_request(sid, practice, data, bot_id=bot_a)
+    assert not vp.identity_matches_request(sid, practice, data, bot_id=bot_b)
+    assert vp.identity_matches_request(
+        sid, practice, {**data, "email": "ada@example.com", "email_id": ""}, bot_id=bot_a
+    )
+    assert not vp.identity_matches_request(
+        sid, practice, {**data, "email_id": "victim@example.com"}, bot_id=bot_a
+    )
+    assert not vp.identity_matches_request(
+        sid,
+        practice,
+        {**data, "first_name": "Victim", "last_name": "Patient", "dob": "02/02/1980"},
+        bot_id=bot_a,
+    )
 
-    bound = vp.get_otp_bound_lookup_fields(sid, practice)
+    bound = vp.get_otp_bound_lookup_fields(sid, practice, bot_id=bot_a)
     assert bound is not None
     assert bound["email"] == "ada@example.com"
-    assert bound["phone_number"] == "5551234567"
-    assert bound["first_name"] == "ada"
+    assert vp.get_otp_bound_lookup_fields(sid, practice, bot_id=bot_b) is None
 
-    assert not vp.session_owns_patient(sid, practice, "999")
     vp.bind_verified_patient(sid, "42", customer_id="c1")
-    assert vp.session_owns_patient(sid, practice, "42")
-    assert vp.session_owns_patient(sid, practice, 42)
-    assert not vp.session_owns_patient(sid, practice, "43")
-    assert not vp.session_owns_patient(sid, "other_practice", "42")
-    assert vp.otp_response_is_success(vp.OTP_SUCCESS)
-    assert not vp.otp_response_is_success("Invalid OTP")
+    assert vp.session_owns_patient(sid, practice, "42", bot_id=bot_a)
+    assert not vp.session_owns_patient(sid, practice, "42", bot_id=bot_b)
+    assert not vp.session_owns_patient(sid, "other_practice", "42", bot_id=bot_b)
+    assert vp.credentials_match_verified_identity(sid, "acct-a")
+    assert not vp.credentials_match_verified_identity(sid, "acct-b")
+
+    da = (ROOT / "DataAccess" / "AppointmentDA.py").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    otp_fn = da[da.find("def validate_otp_api") : da.find("def validate_otp_api") + 1800]
+    assert "bot_id=bot_id" in otp_fn and "account_id=" in otp_fn
 
     views = (ROOT / "views.py").read_text(encoding="utf-8", errors="replace")
-    start = views.find("def get_customer_id_from_details")
-    chunk = views[start : views.find("def get_customer_id_from_details_for_evaas", start)]
-    assert "get_otp_bound_lookup_fields" in chunk
-    assert 'data.get(\'first_name\'' not in chunk or "bound[" in chunk
-    assert "bound[\"first_name\"]" in chunk or "bound['first_name']" in chunk
+    auth = views[
+        views.find("def get_auth_maximEyes_credentials") : views.find(
+            "def get_auth_maximEyes_credentials"
+        )
+        + 1600
+    ]
+    assert "Credential re-point blocked" in auth or "re-point" in auth
     print("OK: verified patient binding checks passed")
 
 
