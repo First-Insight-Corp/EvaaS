@@ -26,9 +26,14 @@ if "get_bound_bot_user_guid" not in hist:
 pa = (Path(__file__).resolve().parents[1] / "Helper" / "parent_assertion.py").read_text(
     encoding="utf-8", errors="replace"
 )
-if "JWT_SECRET_KEY" in pa:
+code = "\n".join(
+    line for line in pa.splitlines() if not line.lstrip().startswith("#")
+)
+if "JWT_SECRET_KEY" in code:
     raise SystemExit("FAIL: parent assertion still falls back to JWT_SECRET_KEY")
-if "EVAA_PARENT_ASSERTION_SECRET" not in pa:
+if "EVAA_PARENT_ASSERTION_SECRET" not in code:
     raise SystemExit("FAIL: dedicated parent assertion secret missing")
+if "response_data.pop" not in chunk:
+    raise SystemExit("FAIL: unbound response still may leak userGuid")
 
 print("OK: EVAA BotUserGuid requires parent-signed assertion")
