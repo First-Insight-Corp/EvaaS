@@ -4198,7 +4198,6 @@ def sync_insurance_data(request):
         # Parse the incoming JSON request body
         data = json.loads(request.body.decode('utf-8'))
         session_id = get_visitor_id_from_request(request)
-        print("Visitor ID from token: get_open_slots_ui", session_id) 
     
         path = data.get('path', '')
 
@@ -4212,6 +4211,35 @@ def sync_insurance_data(request):
         # Error during parsing or token fetching
         print(f"Error fetching the practice or token: {e}")
         return JsonResponse({"error": "Failed to get practice or token."}, status=500)
+
+    from chat_bot.Helper.verified_patient import (
+        deny_unbound_customer,
+        deny_unbound_patient,
+        VERIFIED_IDENTITY_KEY,
+    )
+
+    client_customer_id = data.get("pt_customerID") or data.get("ptCustomerId") or data.get("customer_id")
+    client_patient_number = data.get("patientNumber")
+    denied = deny_unbound_customer(session_id, practice, client_customer_id)
+    if denied:
+        return denied
+    if client_patient_number not in (None, "", "None"):
+        denied = deny_unbound_patient(session_id, practice, client_patient_number)
+        if denied:
+            return denied
+
+    # Force server-bound ids — never write using attacker-chosen patient keys.
+    identity = redis_get(session_id, VERIFIED_IDENTITY_KEY) or {}
+    bound_customer_id = identity.get("customer_id")
+    bound_patient_id = identity.get("patient_id")
+    if not bound_customer_id:
+        return JsonResponse({"error": "OTP verification required."}, status=403)
+
+    wfm_id = data.get("welcomeform_Insurace_Data_ID", 0)
+    if str(wfm_id) not in ("0", "", "None", "null") and wfm_id is not None:
+        from chat_bot.DataAccess.AppointmentDA import _insurance_id_belongs_to_customer
+        if not _insurance_id_belongs_to_customer(token, bound_customer_id, wfm_id):
+            return JsonResponse({"error": "Not authorized for this insurance record."}, status=403)
     
     # Set up headers for API request
     headers = {
@@ -4224,8 +4252,8 @@ def sync_insurance_data(request):
 
     # Prepare the payload from the request data
     payload = {
-        "welcomeform_Insurace_Data_ID": str(data.get('welcomeform_Insurace_Data_ID', 0)),
-        "patientNumber": str(data.get('patientNumber')) if data.get('patientNumber') is not None else None,
+        "welcomeform_Insurace_Data_ID": str(wfm_id or 0),
+        "patientNumber": str(bound_patient_id) if bound_patient_id not in (None, "") else None,
         "insurance_Company_Name": str(data.get('insurance_Company_Name', "")),
         "no_longer_use": data.get('no_longer_use', False),  # Boolean value remains as bool
         "no_insurance_card": data.get('no_insurance_card', False),  # Boolean value remains as bool
@@ -4244,7 +4272,7 @@ def sync_insurance_data(request):
         "description": str(data.get('description', "")),
         "reviewedDate": str(data.get('reviewedDate', "")),
         "is_Processed": data.get('is_Processed', False),  # Boolean value remains as bool
-        "pt_customerID": str(data.get('pt_customerID', 0)),  # Default to 35145 if not provided
+        "pt_customerID": str(bound_customer_id),
         "customeR_INS_COMPANY_REL_ID": str(data.get('customeR_INS_COMPANY_REL_ID', 0)),  # Default to 0
         "isSelfPayObject": data.get('isSelfPayObject', False),  # Boolean value remains as bool
         "selfPay": data.get('selfPay', False),  # Boolean value remains as bool
@@ -4267,7 +4295,6 @@ def sync_insurance_data(request):
     # If the response status is 200, return the response data
     if response.status_code == 200:
         response_data = response.text
-        print(f"Response data from sync_insurance_data ---------------->> {response_data}")
         return HttpResponse(response_data, status=200)
     else:
         return JsonResponse({"error": "Failed to sync insurance data."}, status=500)
