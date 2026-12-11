@@ -56,6 +56,12 @@ RAG_SOURCE = "pinecone"
 PINECONE_API_KEY = os.getenv("PINECONE_API_KEY", "")
 PINECONE_INDEX_NAME = "hheyecare"
 
+# Welcomeform auth for RAG helpers (never hardcode in source)
+WELCOMEFORM_BOT_ID = os.getenv("WELCOMEFORM_BOT_ID", "")
+WELCOMEFORM_VENDOR_ID = os.getenv("WELCOMEFORM_VENDOR_ID", "")
+WELCOMEFORM_VENDOR_PASSWORD = os.getenv("WELCOMEFORM_VENDOR_PASSWORD", "")
+WELCOMEFORM_ACCOUNT_ID = os.getenv("WELCOMEFORM_ACCOUNT_ID", "")
+
 # PINECONE_BOT = "burneteyecarepinecone"
 PINECONE_BOT = ["maximeye","burneteyecarepinecone"]
 

@@ -17,21 +17,65 @@ def _api_url(path: str) -> str:
     return f"{base_url.rstrip('/')}/{path.lstrip('/')}"
 
 
+def _welcomeform_auth_payload() -> Optional[dict]:
+    """Build Authenticate payload from env or per-bot credential lookup — never hardcode secrets."""
+    bot_id = os.getenv("WELCOMEFORM_BOT_ID", "").strip()
+    if bot_id:
+        try:
+            resp = requests.get(
+                _api_url("api/PracticeDetails/CB_GetVendorsCredentialsFromBotID"),
+                params={"BotID": bot_id},
+                timeout=15,
+            )
+            resp.raise_for_status()
+            vendors = resp.json()
+            if isinstance(vendors, list):
+                match = next(
+                    (
+                        item
+                        for item in vendors
+                        if isinstance(item, dict) and item.get("vendorName") == "WelcomeformAPI"
+                    ),
+                    None,
+                )
+                if match and match.get("vendorId") and match.get("vendorPassword") and match.get("accountId"):
+                    return {
+                        "vendorId": match["vendorId"],
+                        "vendorPassword": match["vendorPassword"],
+                        "accountId": match["accountId"],
+                    }
+        except Exception as e:
+            print(f"Per-bot credential lookup failed: {type(e).__name__}")
+
+    vendor_id = os.getenv("WELCOMEFORM_VENDOR_ID", "").strip()
+    vendor_password = os.getenv("WELCOMEFORM_VENDOR_PASSWORD", "").strip()
+    account_id = os.getenv("WELCOMEFORM_ACCOUNT_ID", "").strip()
+    if vendor_id and vendor_password and account_id:
+        return {
+            "vendorId": vendor_id,
+            "vendorPassword": vendor_password,
+            "accountId": account_id,
+        }
+    return None
+
+
 def authenticate() -> str:
     """Authenticate with Welcomeform API; returns bearer token string."""
+    payload = _welcomeform_auth_payload()
+    if not payload:
+        print(
+            "Authentication skipped: set WELCOMEFORM_BOT_ID or "
+            "WELCOMEFORM_VENDOR_ID / WELCOMEFORM_VENDOR_PASSWORD / WELCOMEFORM_ACCOUNT_ID"
+        )
+        return ""
     url = _api_url("Authenticate")
     headers = {"Content-Type": "application/json"}
-    payload = {
-        "vendorId": "e544cb04-305e-4488-aaaa-2978a2b83e0f",
-        "vendorPassword": "password@123",
-        "accountId": "maxtraining2",
-    }
     try:
         response = requests.post(url, json=payload, headers=headers, timeout=30)
         response.raise_for_status()
         return response.text.strip().strip('"')
     except Exception as e:
-        print(f"Authentication failed: {e}")
+        print(f"Authentication failed: {type(e).__name__}")
         return ""
 
 

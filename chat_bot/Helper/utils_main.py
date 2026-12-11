@@ -6,78 +6,16 @@ from .delay_config import log_event
 from chat_bot.config import base_url
 
 ## getting authentication token
+# Vendor credentials must come from CB_GetVendorsCredentialsFromBotID or env — never hardcode here.
 
 # def get_practice_token(practice) -> str:
-#     """
-#         Get authentication token using vendor and account credentials.
-#     """
-#     print("Get practice authentication token")
+#     """Legacy helper removed: do not embed vendor passwords in source."""
 #     auth_url = "https://aiassistant2.eyeclinic.ai:444/AuthenticateV2"
-
-#     auth_payload = None
-
-#     practices_dictionary = {
-#         "hheyecare":[
-            
-#                 {
-#                     "vendorName": "MaximEyesIO",
-#                     "accountId": "hheyecare",
-#                     "vendorId": "e59ec838-2fc5-4639-b761-78e3ec55176c",
-#                     "vendorPassword": "password@123",
-#                     "accountPassword": "DVWL2315@842"
-#                 },
-#                 {
-#                     "vendorName": "Chatbot",
-#                     "accountId": "hheyecare",
-#                     "vendorId": "e59ec838-2fc5-4639-b761-78e3ec55187b",
-#                     "vendorPassword": "MrklIuaJzKbzlMSNKamZppiLvSrL4hgdjFGoO9iEPo0=",
-#                     "accountPassword": "wwgKX2dL73KIifRQlCQpnjAxzf8Jv/bncsjOXAPbaoo="
-#                 },
-#                 {
-#                     "vendorName": "WelcomeformAPI",
-#                     "accountId": "chatbot1",
-#                     "vendorId": "e544cb04-305e-4488-aaaa-2978a2b83e0f",
-#                     "vendorPassword": "password@123",
-#                     "accountPassword": ""
-#                 }
-#         ],
-#         "sebia": [
-#                 {
-#                     "vendorName": "MaximEyesIO",
-#                     "accountId": "sebia",
-#                     "vendorId": "e59ec838-2fc5-4639-b761-78e3ec55176c",
-#                     "vendorPassword": "password@123",
-#                     "accountPassword": "DVWL2315@842"
-#                 },
-#                 {
-#                     "vendorName": "Chatbot",
-#                     "accountId": "sebia",
-#                     "vendorId": "e59ec838-2fc5-4639-b761-78e3ec55187b",
-#                     "vendorPassword": "MrklIuaJzKbzlMSNKamZppiLvSrL4hgdjFGoO9iEPo0=",
-#                     "accountPassword": "5K3RE0giIoR1prvPKG779okjcoi4oeTtk86KsOA5UPs="
-#                 },
-#                 {
-#                     "vendorName": "WelcomeformAPI",
-#                     "accountId": "chatbot2",
-#                     "vendorId": "e544cb04-305e-4488-aaaa-2978a2b83e0f",
-#                     "vendorPassword": "password@123",
-#                     "accountPassword": ""
-#                 }
-#             ]
-#     }
-#     try :
-#         for val in practices_dictionary[f'{practice}']:
-#             if val["vendorName"] == "Chatbot":
-#                 auth_payload = val
-#     except Exception as e:
-#         print(f'Error in authentication :: {e}')
-
-#     headers = {'Content-Type': 'application/json'}
+#     auth_payload = None  # load from env / per-bot API
 #     try:
-#         auth_response = requests.post(auth_url, json=auth_payload, headers=headers)
+#         auth_response = requests.post(auth_url, json=auth_payload, headers={'Content-Type': 'application/json'})
 #         auth_response.raise_for_status()
 #         response_json = auth_response.json()
-
 #         if response_json.get('isToken'):
 #             print(response_json)
 #             return response_json.get('token')
@@ -117,14 +55,12 @@ def get_api_welcome_token(request):
     # result = next((item for item in data if item["vendorName"] == vendor_name_to_find), None)
     url = f"{base_url}/Authenticate"
 
-    print(f"Call for Payload from get_api_welcome_token part :::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::: {result}")
     payload = {
         "vendorId": result["vendorId"],          
         "vendorPassword": result["vendorPassword"], 
         "accountId": result["accountId"]        
     }
-
-    print(f"Payload from get_api_welcome_token part :::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::: {payload}")
+    # Never log vendorPassword / auth payloads.
 
     headers = {
         "Content-Type": "application/json"
