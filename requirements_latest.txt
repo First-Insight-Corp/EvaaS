@@ -241,4 +241,4 @@ xxhash
 yarl
 zipp
 langgraph
-mcp==1.9.4
+mcp>=1.10.0

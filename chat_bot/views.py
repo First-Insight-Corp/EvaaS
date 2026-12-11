@@ -136,11 +136,11 @@ is_recieved = False
 def get_visitor_id_from_request(request, default_id="66af8813-cd41-4235-b9be-5712f6f96d6f"):
     try:
         token_str = request.headers.get("Authorization", "").split("Bearer ")[1]
-        print(f"JWT token string : {token_str}")
+        # Never log JWT / bearer values — they appear in rotated and shipped logs.
         return AccessToken(token_str).get("visitor_id", default_id)
     except Exception as e:
-        print(f"[JWT ERROR] {e}")
-        log_session(f"[JWT ERROR] {e}")
+        print(f"[JWT ERROR] {type(e).__name__}")
+        log_session(f"[JWT ERROR] {type(e).__name__}")
         return default_id
     
     
@@ -2807,7 +2807,9 @@ class AnonymousTokenView(APIView):
             return Response({"error": f"Failed to get or create guest user: {str(e)}"}, status=500)
 
         token = AccessToken.for_user(guest_user)
-        token['visitor_id'] = request.GET.get("session_id") or str(uuid.uuid4())
+        # Always mint visitor_id server-side. Never copy a caller-supplied session_id
+        # into the claim — that lets anyone who learns a UUID hijack that chat session.
+        token['visitor_id'] = str(uuid.uuid4())
 
         return Response({"token": str(token)})
 
@@ -3640,6 +3642,12 @@ def get_customer_id_from_details(request):
 
         path = data.get('path', '')
         practice = path.split('/')[-2]
+        from chat_bot.Helper.verified_patient import (
+            identity_matches_request,
+            bind_verified_patient,
+        )
+        if not identity_matches_request(session_id, practice, data):
+            return JsonResponse({"error": "OTP verification required."}, status=403)
         # token = get_welcomeform_token(practice, request)
         token = get_practice_token(session_id, practice, request)
 
@@ -3682,6 +3690,11 @@ def get_customer_id_from_details(request):
                 customer_id = response_data.get('customerId')
                 # request.session[f'customer_id_{tab_id}'] = customer_id
                 redis_set(session_id, f'customer_id_{tab_id}', customer_id)
+                bind_verified_patient(
+                    session_id,
+                    response_data.get("patientNumber"),
+                    customer_id,
+                )
             except ValueError:
                 return JsonResponse({"error": "Failed to parse JSON response."}, status=500)
             return JsonResponse(response_data)
@@ -3951,6 +3964,11 @@ def get_patient_appointment_status(request):
     if not patient_id:
         all_appointments_str = "User Not Found, Failed to get appointment."
         return JsonResponse({"response": all_appointments_str})
+
+    from chat_bot.Helper.verified_patient import deny_unbound_patient
+    denied = deny_unbound_patient(session_id, practice, patient_id)
+    if denied:
+        return denied
 
     headers = {
         'Content-Type': 'application/json',

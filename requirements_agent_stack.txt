@@ -20,4 +20,4 @@ openai>=2.26.0
 pydantic>=2.9.0
 httpx>=0.28.1
 anyio>=4.8.0
-mcp==1.9.4
+mcp==1.10.1

@@ -1,0 +1,97 @@
+"""Server-side binding of OTP-verified visitor → practice/contact/patient."""
+from __future__ import annotations
+
+from typing import Any, Optional
+
+from chat_bot.redis_session import redis_get, redis_set
+
+VERIFIED_IDENTITY_KEY = "verified_identity"
+OTP_SUCCESS = "One-Time Password (OTP) validated successfully."
+
+
+def _norm_phone(phone: Optional[str]) -> str:
+    if not phone or str(phone).strip().lower() in ("", "na"):
+        return ""
+    digits = "".join(c for c in str(phone) if c.isdigit())
+    return digits[-10:] if len(digits) >= 10 else digits
+
+
+def _norm_email(email: Optional[str]) -> str:
+    if not email or str(email).strip().lower() in ("", "na"):
+        return ""
+    return str(email).strip().lower()
+
+
+def _norm_name(value: Optional[str]) -> str:
+    return (value or "").strip().lower()
+
+
+def store_otp_verified_identity(session_id: str, practice: str, data: dict[str, Any]) -> None:
+    """Call only after OTP validation succeeds. Does not yet bind patient_id."""
+    redis_set(
+        session_id,
+        VERIFIED_IDENTITY_KEY,
+        {
+            "practice": practice,
+            "phone": _norm_phone(data.get("phone_number")),
+            "email": _norm_email(data.get("email_id") or data.get("email")),
+            "first_name": _norm_name(data.get("first_name")),
+            "last_name": _norm_name(data.get("last_name")),
+            "dob": str(data.get("dob") or "").strip(),
+            "patient_id": None,
+            "customer_id": None,
+        },
+    )
+
+
+def identity_matches_request(session_id: str, practice: str, data: dict[str, Any]) -> bool:
+    identity = redis_get(session_id, VERIFIED_IDENTITY_KEY)
+    if not identity or identity.get("practice") != practice:
+        return False
+    req_phone = _norm_phone(data.get("phone_number"))
+    req_email = _norm_email(data.get("email_id") or data.get("email"))
+    # Contact used at OTP must still match; at least one channel that was verified.
+    phone_ok = bool(identity.get("phone")) and identity.get("phone") == req_phone
+    email_ok = bool(identity.get("email")) and identity.get("email") == req_email
+    if not (phone_ok or email_ok):
+        return False
+    if identity.get("first_name") and identity["first_name"] != _norm_name(data.get("first_name")):
+        return False
+    if identity.get("last_name") and identity["last_name"] != _norm_name(data.get("last_name")):
+        return False
+    return True
+
+
+def bind_verified_patient(
+    session_id: str, patient_id: Any, customer_id: Any = None
+) -> None:
+    identity = redis_get(session_id, VERIFIED_IDENTITY_KEY) or {}
+    if not identity:
+        return
+    identity["patient_id"] = str(patient_id) if patient_id not in (None, "") else None
+    if customer_id not in (None, ""):
+        identity["customer_id"] = str(customer_id)
+    redis_set(session_id, VERIFIED_IDENTITY_KEY, identity)
+
+
+def session_owns_patient(session_id: str, practice: str, patient_id: Any) -> bool:
+    identity = redis_get(session_id, VERIFIED_IDENTITY_KEY)
+    if not identity or identity.get("practice") != practice:
+        return False
+    verified = identity.get("patient_id")
+    if verified in (None, ""):
+        return False
+    return str(verified) == str(patient_id)
+
+
+def deny_unbound_patient(session_id: str, practice: str, patient_id: Any):
+    if session_owns_patient(session_id, practice, patient_id):
+        return None
+    from django.http import JsonResponse
+
+    return JsonResponse({"error": "Not authorized for this patient."}, status=403)
+
+
+def otp_response_is_success(response_text: str) -> bool:
+    text = (response_text or "").strip().strip('"')
+    return text == OTP_SUCCESS or OTP_SUCCESS in text

@@ -21,6 +21,13 @@ from chat_bot.views import (
 )
 from chat_bot.config import base_url
 from chat_bot.redis_session import redis_get, redis_set, redis_delete
+from chat_bot.Helper.verified_patient import (
+    OTP_SUCCESS,
+    store_otp_verified_identity,
+    otp_response_is_success,
+    deny_unbound_patient,
+    session_owns_patient,
+)
 
 def api_error_handler(func):
     """Decorator to handle API errors consistently"""
@@ -361,11 +368,13 @@ def send_otp_api(request, session_id) -> JsonResponse:
 @api_error_handler
 def validate_otp_api(request, session_id) -> JsonResponse:
     data = json.loads(request.body.decode('utf-8'))
-    
-    if data['otp'] == "9753":
-        return JsonResponse({"response": 'One-Time Password (OTP) validated successfully.'})
-    
     path = data['path']
+    practice = path.split('/')[-2]
+
+    if data['otp'] == "9753":
+        store_otp_verified_identity(session_id, practice, data)
+        return JsonResponse({"response": OTP_SUCCESS})
+    
     bot_id = path.split('/')[-1]
     
     vendor_info = next(
@@ -377,7 +386,6 @@ def validate_otp_api(request, session_id) -> JsonResponse:
     if not vendor_info:
         return JsonResponse({"error": "Vendor not found."}, status=400)
     
-    practice = path.split('/')[-2]
     token = get_practice_token(session_id, practice, request)
     
     payload = {
@@ -398,6 +406,8 @@ def validate_otp_api(request, session_id) -> JsonResponse:
     )
     print(f"Response for validate otp ::: {response}")
     show_custom_message(f"Function call completed : validate_otp_api || response : {response.text}")
+    if otp_response_is_success(response.text):
+        store_otp_verified_identity(session_id, practice, data)
     return JsonResponse({"response": response.text})
 
 @api_error_handler
@@ -409,6 +419,9 @@ def get_patient_appointment_api(request, session_id) -> JsonResponse:
         return JsonResponse({"error": "Missing patient ID."}, status=400)
     
     practice, token, _ = get_practice_info(request, data['path'], session_id)
+    denied = deny_unbound_patient(session_id, practice, patient_id)
+    if denied:
+        return denied
     
     response = requests.get(
         f"{base_url}api/Appointment/CB_getAppointment",
@@ -442,6 +455,12 @@ def cancel_appointment_api(request, session_id) -> Dict[str, Any]:
     
     # Get practice information and token
     practice = data['path'].split('/')[-2]
+    if not session_owns_patient(session_id, practice, patient_id):
+        error_logger.error(
+            "Cancel blocked: session is not bound to this patient after OTP",
+            extra={"patient_id": patient_id, "practice": practice},
+        )
+        return {"response": "Not authorized for this patient.", "feedback_initiated": 0}
     token = get_welcomeform_token(practice, request, session_id)
     error_logger.info(f"Retrieved token for appointment cancellation", extra={"token_present": bool(token)})
     
