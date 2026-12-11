@@ -3616,12 +3616,6 @@ def get_customer_id_from_details(request):
         print("Visitor ID from token:", session_id) 
         
         data = json.loads(request.body.decode('utf-8'))
-        first_name = data.get('first_name', '')
-        last_name = data.get('last_name', '')
-        middle_name = data.get('middle_name', '')
-        dob = data.get('dob', '')
-        phone_number = data.get('phone_number', '')
-        email = data.get('email', '')
         tab_id = data.get('tab_id', '')
         
 
@@ -3630,8 +3624,13 @@ def get_customer_id_from_details(request):
         from chat_bot.Helper.verified_patient import (
             identity_matches_request,
             bind_verified_patient,
+            get_otp_bound_lookup_fields,
         )
         if not identity_matches_request(session_id, practice, data):
+            return JsonResponse({"error": "OTP verification required."}, status=403)
+        # Lookup/bind only with OTP-proved fields — ignore client demographics/contacts.
+        bound = get_otp_bound_lookup_fields(session_id, practice)
+        if not bound:
             return JsonResponse({"error": "OTP verification required."}, status=403)
         # token = get_welcomeform_token(practice, request)
         token = get_practice_token(session_id, practice, request)
@@ -3652,12 +3651,12 @@ def get_customer_id_from_details(request):
         }
         
         payload = {
-            "firstName": first_name,
-            "lastName": last_name,
-            "middleName": middle_name,
-            "dob": dob,
-            "phoneNumber": phone_number,
-            "email": email,
+            "firstName": bound["first_name"],
+            "lastName": bound["last_name"],
+            "middleName": "",
+            "dob": bound["dob"],
+            "phoneNumber": bound["phone_number"],
+            "email": bound["email"],
             "SessionID": session_id
         }
         
