@@ -3777,14 +3777,16 @@ def get_customer_id_from_details_for_evaas(request):
             response = requests.post(url, headers=headers, json=payload, params={'practiceName': practice})
             response.raise_for_status()
             try:
-                response_data = response.json()
+                response_data = dict(response.json())
                 # Do NOT bind response_data['userGuid'] from client-asserted demographics.
                 if verified_guid:
-                    response_data = dict(response_data)
                     response_data["identityBound"] = True
                 else:
-                    response_data = dict(response_data)
                     response_data["identityBound"] = False
+                    # Demographics are not proof of identity — do not leak userGuid
+                    # to a guest who only guessed name/email/phone.
+                    for key in ("userGuid", "user_guid", "BotUserGuid", "botUserGuid"):
+                        response_data.pop(key, None)
             except ValueError:
                 return JsonResponse({"error": "Failed to parse JSON response."}, status=500)
             return JsonResponse(response_data)

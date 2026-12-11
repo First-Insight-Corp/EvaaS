@@ -11,10 +11,8 @@ GUID_KEY = "BotUserGuid_{session_id}"
 
 
 def _secret() -> str:
-    return (
-        os.getenv("EVAA_PARENT_ASSERTION_SECRET", "").strip()
-        or os.getenv("JWT_SECRET_KEY", "").strip()
-    )
+    # Dedicated secret only — never fall back to JWT_SECRET_KEY (guest tokens).
+    return os.getenv("EVAA_PARENT_ASSERTION_SECRET", "").strip()
 
 
 def verify_parent_assertion(assertion: str) -> Optional[dict[str, Any]]:
