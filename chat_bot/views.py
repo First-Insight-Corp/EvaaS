@@ -1399,7 +1399,7 @@ def home_practice(request, env, base, id):
             return render(request, f"{file_name}", {
                 # 'session_id': session_id,
                 'practice_id': id,
-                "token": token,
+                # Do not put MaximEyes/WelcomeForm bearer in the page — anonymous visitors can read view-source.
                 'path': path,
                 'customer_id': customer_id,
                 'user_id': user_id,
@@ -2563,7 +2563,8 @@ def api_getCustomer_id(request,firstName,lastName,dob,phoneNumber,email):
 
     data = json.loads(request.body.decode('utf-8'))
     path_var = data.get('path', '')
-    token = data.get('token','')
+    session_id = get_visitor_id_from_request(request) or "66af8813-cd41-4235-b9be-5712f6f96d6f"
+    token = get_auth_maximEyes_credentials(session_id, path_var, request)
     tab_id = data.get('tab_id', '')
     print("PPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPP")
     print(firstName,lastName,dob,phoneNumber,email)
@@ -2851,10 +2852,11 @@ def chatbot_view(request):
         # log_event(path, "Started : chatbot_view")
         
         
-        # Slot 1
+        # Slot 1 — resolve MaximEyes bearer server-side; never trust a client-supplied token
+        path_var = data.get("path",'')
+        token = ''
         try :
-            token = data.get('token', '')
-            path_var = data.get("path",'')
+            token = get_auth_maximEyes_credentials(session_id, path_var, request)
             load_calendar = data.get("load_calendar",'')
             chat_source = data.get("chat_source",'')
         except Exception as e:
@@ -2862,7 +2864,7 @@ def chatbot_view(request):
             print(f'Chatbot View slot 1 : {e}')
         
         practice = path_var
-        print("token=",token)
+        print("token resolved server-side")
         
         # Slot 2 :
         try :
@@ -3530,8 +3532,8 @@ def save_bot_chats(request):
         chat_source = data.get('chat_source','')
         message = data.get('message','')
         phone_number = data.get('phone_number', '')
-        token = data.get('token','')
         path = data.get('path', '')
+        token = get_auth_maximEyes_credentials(session_id, path, request)
         practice = path.split('/')[-2]
         locationName = data.get('locationName', '')
         if locationName is not None and locationName.strip() != '':
@@ -3542,7 +3544,6 @@ def save_bot_chats(request):
         print("sessionId",session_id)
         print("path",path)
         print("chat_source",chat_source)
-        print("token",token)
 
         print("&"*50)
 
@@ -3582,8 +3583,8 @@ def save_user_chats(request):
         chat_source = data.get('chat_source','')
         message = data.get('message','')
         phone_number = data.get('phone_number', '')
-        token = data.get('token','')
         path = data.get('path', '')
+        token = get_auth_maximEyes_credentials(session_id, path, request)
         practice = path.split('/')[-2]
         locationName = data.get('locationName', '')
         if locationName is not None and locationName.strip() != '':
@@ -3594,7 +3595,6 @@ def save_user_chats(request):
         print("sessionId",session_id)
         print("path",path)
         print("chat_source",chat_source)
-        print("token",token)
 
         print("&"*50)
 
@@ -4550,7 +4550,7 @@ def get_user_chat_history(request):
         
     except Exception as e:
         print(f"Error fetching the practice or token: {e}")
-        return JsonResponse({"error": "Failed to get practice token.","practice":practice , "token":token}, status=500)
+        return JsonResponse({"error": "Failed to get practice token.","practice":practice}, status=500)
 
     try:
         BotUserGuid = redis_get(session_id, f"BotUserGuid_{session_id}")
