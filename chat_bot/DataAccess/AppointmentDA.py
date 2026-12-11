@@ -27,6 +27,9 @@ from chat_bot.Helper.verified_patient import (
     deny_unbound_patient,
     deny_unbound_customer,
     session_owns_patient,
+    otp_attempts_blocked,
+    record_otp_failure,
+    clear_otp_failures,
 )
 
 def api_error_handler(func):
@@ -371,6 +374,12 @@ def validate_otp_api(request, session_id) -> JsonResponse:
     path = data['path']
     practice = path.split('/')[-2]
     bot_id = path.split('/')[-1]
+
+    if otp_attempts_blocked(session_id, practice, data):
+        return JsonResponse(
+            {"error": "Too many invalid OTP attempts. Try again later."},
+            status=429,
+        )
     
     vendor_info = next(
         (item for item in get_vendor_credentials(bot_id)
@@ -392,17 +401,23 @@ def validate_otp_api(request, session_id) -> JsonResponse:
         "recipientAddress": data['email_id'],
         "recipientPhone": data['phone_number']
     }
-    print(f"Payload for validate otp ::: {payload}")
     response = requests.post(
         f"{base_url}CB_ValidateOTP",
         json=payload,
         headers=get_headers(token),
         params={"PracticeName": vendor_info['accountId']}
     )
-    print(f"Response for validate otp ::: {response}")
-    show_custom_message(f"Function call completed : validate_otp_api || response : {response.text}")
+    show_custom_message("Function call completed : validate_otp_api")
     if otp_response_is_success(response.text):
+        clear_otp_failures(session_id, practice, data)
         store_otp_verified_identity(session_id, practice, data)
+    else:
+        record_otp_failure(session_id, practice, data)
+        if otp_attempts_blocked(session_id, practice, data):
+            return JsonResponse(
+                {"error": "Too many invalid OTP attempts. Try again later."},
+                status=429,
+            )
     return JsonResponse({"response": response.text})
 
 @api_error_handler
