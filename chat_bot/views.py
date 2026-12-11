@@ -4268,49 +4268,105 @@ def sync_insurance_data(request):
 @api_view(["POST"]) 
 @permission_classes([IsAuthenticated])
 def upload_card_api(request):
-    if request.method == "POST":
-        try:
-            files = request.FILES.getlist('files')
-            
-            # Check if files are provided
-            if not files:
-                return JsonResponse({"message": "No files provided"}, status=400)
-
-            # Check if more than 2 files are provided
-            if len(files) > 2:
-                return JsonResponse({"message": "Only 2 files are allowed"}, status=400)
-
-            pdf_buffer = None
-
-            # Check if all files are images or pdf
-            for file in files:
-                try:
-                    if file.content_type.startswith('image/'):
-                        img = Image.open(file)
-                        if pdf_buffer is None:
-                            pdf_buffer = io.BytesIO()
-                        img.save(pdf_buffer, format='PDF', save_all=True)
-                    elif file.content_type == 'application/pdf':
-                        if pdf_buffer is None:
-                            pdf_buffer = io.BytesIO()
-                        for chunk in file.chunks():
-                            pdf_buffer.write(chunk)
-                    else:
-                        return JsonResponse({"message": "Only images and pdf files are allowed"}, status=400)
-                except Exception as e:
-                    return JsonResponse({"error": str(e)}, status=500)
-
-            # Send PDF to OCR function
-            if pdf_buffer is not None:
-                pdf_buffer.seek(0)
-                response = upload_card(pdf_buffer)
-                return JsonResponse(response, status=200)
-            else:
-                return JsonResponse({"error": "No PDF data found"}, status=500)
-        except Exception as e:
-            return JsonResponse({"error": str(e)}, status=500)
-    else:
+    if request.method != "POST":
         return JsonResponse({"error": "Invalid request method"}, status=405)
+
+    from django.core.cache import cache
+    from chat_bot.Helper.upload_limits import (
+        MAX_FILES,
+        MAX_UPLOAD_BYTES,
+        MAX_PDF_BYTES,
+        MAX_IMAGE_PIXELS,
+        MAX_IMAGE_DIMENSION,
+        MAX_IMAGE_FRAMES,
+        UPLOADS_PER_MINUTE,
+        sniff_upload_kind,
+        read_header,
+    )
+
+    try:
+        session_id = get_visitor_id_from_request(request)
+        rate_key = f"upload_card_rate:{session_id}"
+        used = int(cache.get(rate_key) or 0)
+        if used >= UPLOADS_PER_MINUTE:
+            return JsonResponse({"error": "Upload rate limit exceeded. Try again shortly."}, status=429)
+        cache.set(rate_key, used + 1, timeout=60)
+
+        files = request.FILES.getlist("files")
+        if not files:
+            return JsonResponse({"message": "No files provided"}, status=400)
+        if len(files) > MAX_FILES:
+            return JsonResponse({"message": f"Only {MAX_FILES} files are allowed"}, status=400)
+
+        Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+        pdf_buffer = io.BytesIO()
+        image_pages = []
+
+        for uploaded in files:
+            if getattr(uploaded, "size", 0) and uploaded.size > MAX_UPLOAD_BYTES:
+                return JsonResponse({"error": "File too large."}, status=400)
+
+            kind = sniff_upload_kind(read_header(uploaded))
+            if kind is None:
+                return JsonResponse(
+                    {"message": "Only images and pdf files are allowed"}, status=400
+                )
+
+            if kind == "image":
+                try:
+                    img = Image.open(uploaded)
+                    img.verify()  # structural check without full decode
+                    uploaded.seek(0)
+                    img = Image.open(uploaded)
+                except Image.DecompressionBombError:
+                    return JsonResponse({"error": "Image exceeds safe size limits."}, status=400)
+                except Exception:
+                    return JsonResponse({"error": "Invalid image file."}, status=400)
+
+                width, height = img.size
+                if width > MAX_IMAGE_DIMENSION or height > MAX_IMAGE_DIMENSION:
+                    return JsonResponse({"error": "Image dimensions too large."}, status=400)
+                if width * height > MAX_IMAGE_PIXELS:
+                    return JsonResponse({"error": "Image exceeds safe size limits."}, status=400)
+
+                n_frames = getattr(img, "n_frames", 1) or 1
+                if n_frames > MAX_IMAGE_FRAMES:
+                    return JsonResponse({"error": "Too many image frames."}, status=400)
+
+                # Insurance cards: first frame only — never expand all frames from untrusted input.
+                img.seek(0)
+                image_pages.append(img.convert("RGB"))
+            else:  # pdf — accept only when no images are mixed in this request
+                if image_pages:
+                    return JsonResponse(
+                        {"error": "Do not mix images and PDF in one upload."}, status=400
+                    )
+                total = 0
+                for chunk in uploaded.chunks():
+                    total += len(chunk)
+                    if total > MAX_UPLOAD_BYTES or pdf_buffer.tell() + len(chunk) > MAX_PDF_BYTES:
+                        return JsonResponse({"error": "File too large."}, status=400)
+                    pdf_buffer.write(chunk)
+
+        if image_pages:
+            first, rest = image_pages[0], image_pages[1:]
+            first.save(
+                pdf_buffer,
+                format="PDF",
+                save_all=bool(rest),
+                append_images=rest,
+            )
+            if pdf_buffer.tell() > MAX_PDF_BYTES:
+                return JsonResponse({"error": "PDF output too large."}, status=400)
+        elif pdf_buffer.tell() == 0:
+            return JsonResponse({"error": "No PDF data found"}, status=500)
+
+        pdf_buffer.seek(0)
+        response = upload_card(pdf_buffer)
+        return JsonResponse(response, status=200)
+    except Exception as e:
+        error_logger.error(f"upload_card_api failed: {e}", exc_info=True)
+        return JsonResponse({"error": "Upload failed."}, status=500)
 
 
 def upload_card(file_buffer):
