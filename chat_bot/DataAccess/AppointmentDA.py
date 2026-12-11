@@ -22,7 +22,6 @@ from chat_bot.views import (
 from chat_bot.config import base_url
 from chat_bot.redis_session import redis_get, redis_set, redis_delete
 from chat_bot.Helper.verified_patient import (
-    OTP_SUCCESS,
     store_otp_verified_identity,
     otp_response_is_success,
     deny_unbound_patient,
