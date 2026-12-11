@@ -367,10 +367,13 @@ def update_chat_history(request, session_id, role, content):
     path = data.get('path', '')
 
     log_event(path, "Function call : update_chat_history", 1378, session_id)
+    from chat_bot.Helper.chat_limits import trim_history, truncate_chat_input
+
     history = get_chat_history_1(request, session_id)
     # Do not log chat history contents — may include PHI and ends up in rotated/shipped logs.
 
-    history.append({"role": role, "content": content})
+    history.append({"role": role, "content": truncate_chat_input(content)})
+    history = trim_history(history)
     
     # request.session[f"history_{session_id}"] = history
     redis_set(session_id, f"history_{session_id}", history)
@@ -392,7 +395,10 @@ def get_information(user_message, request, session_id, path):
 
     log_event(path, "Inside 1: get_information", 1400, session_id)
 
-    context = get_chat_history_1(request, session_id)
+    from chat_bot.Helper.chat_limits import llm_context, truncate_chat_input
+
+    context = llm_context(get_chat_history_1(request, session_id))
+    user_message = truncate_chat_input(user_message)
     # Never log full conversation context or user profile rows (PHI).
     user_data = UserProfile.objects.filter(session_id=session_id).values()
     
@@ -2804,8 +2810,13 @@ class AnonymousTokenView(APIView):
 def chatbot_view(request):
     global CachedLocation
     if request.method == "POST":
+        from chat_bot.Helper.chat_limits import (
+            chat_rate_limited,
+            truncate_chat_input,
+        )
+
         data = json.loads(request.body.decode('utf-8'))
-        user_input = data.get('input', '')
+        user_input = truncate_chat_input(data.get('input', ''))
         save_only = data.get('save_only', False)
         # global session                 ############ cahnges
             
@@ -2814,6 +2825,13 @@ def chatbot_view(request):
         
         if not session_id:
             session_id = "66af8813-cd41-4235-b9be-5712f6f96d6f"
+
+        # Guest tokens are free — throttle LLM turns before any OpenAI/MaximEyes work.
+        if not save_only and chat_rate_limited(session_id):
+            return JsonResponse(
+                {"error": "Too many chat requests. Please wait a moment."},
+                status=429,
+            )
         
         # session_id = data.get('session_id', '')
         browser_context = data.get('browser_context', '')
