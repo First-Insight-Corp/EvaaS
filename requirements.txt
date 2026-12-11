@@ -177,4 +177,4 @@ flask
 utils
 langfuse 
 newrelic
-mcp==1.9.4
+mcp==1.10.1
