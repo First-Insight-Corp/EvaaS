@@ -370,11 +370,6 @@ def validate_otp_api(request, session_id) -> JsonResponse:
     data = json.loads(request.body.decode('utf-8'))
     path = data['path']
     practice = path.split('/')[-2]
-
-    if data['otp'] == "9753":
-        store_otp_verified_identity(session_id, practice, data)
-        return JsonResponse({"response": OTP_SUCCESS})
-    
     bot_id = path.split('/')[-1]
     
     vendor_info = next(

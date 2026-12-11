@@ -524,10 +524,6 @@ def send_otp_user(request, args):
 
 def validate_otp(request, args, otp):
         # API URL with query parameter for PracticeName
-    if otp == 9753:
-        return "OTP validated successfully."
-    
-    
     data = json.loads(request.body.decode('utf-8'))
     path = data.get('path', '')
     sessionid = data.get('session_id', '')
