@@ -113,3 +113,41 @@ def deny_unbound_customer(session_id: str, practice: str, customer_id: Any):
 def otp_response_is_success(response_text: str) -> bool:
     text = (response_text or "").strip().strip('"')
     return text == OTP_SUCCESS or OTP_SUCCESS in text
+
+
+# Server-side OTP brute-force limits (do not rely on client JS).
+MAX_OTP_ATTEMPTS = 5
+OTP_ATTEMPT_WINDOW_SECONDS = 15 * 60
+
+
+def _otp_attempt_keys(session_id: str, practice: str, data: dict[str, Any]) -> tuple[str, str]:
+    recipient = _norm_phone(data.get("phone_number")) or _norm_email(
+        data.get("email_id") or data.get("email")
+    ) or "unknown"
+    return (
+        f"otp_fail_session:{session_id}:{practice}",
+        f"otp_fail_recipient:{practice}:{recipient}",
+    )
+
+
+def otp_attempts_blocked(session_id: str, practice: str, data: dict[str, Any]) -> bool:
+    from django.core.cache import cache
+
+    for key in _otp_attempt_keys(session_id, practice, data):
+        if int(cache.get(key) or 0) >= MAX_OTP_ATTEMPTS:
+            return True
+    return False
+
+
+def record_otp_failure(session_id: str, practice: str, data: dict[str, Any]) -> None:
+    from django.core.cache import cache
+
+    for key in _otp_attempt_keys(session_id, practice, data):
+        cache.set(key, int(cache.get(key) or 0) + 1, timeout=OTP_ATTEMPT_WINDOW_SECONDS)
+
+
+def clear_otp_failures(session_id: str, practice: str, data: dict[str, Any]) -> None:
+    from django.core.cache import cache
+
+    for key in _otp_attempt_keys(session_id, practice, data):
+        cache.delete(key)
