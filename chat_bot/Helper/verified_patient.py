@@ -44,22 +44,52 @@ def store_otp_verified_identity(session_id: str, practice: str, data: dict[str, 
     )
 
 
+def _request_email(data: dict[str, Any]) -> str:
+    # OTP and UI send email_id; some callers send email — accept both for comparison only.
+    return _norm_email(data.get("email_id") or data.get("email"))
+
+
 def identity_matches_request(session_id: str, practice: str, data: dict[str, Any]) -> bool:
     identity = redis_get(session_id, VERIFIED_IDENTITY_KEY)
     if not identity or identity.get("practice") != practice:
         return False
     req_phone = _norm_phone(data.get("phone_number"))
-    req_email = _norm_email(data.get("email_id") or data.get("email"))
-    # Contact used at OTP must still match; at least one channel that was verified.
-    phone_ok = bool(identity.get("phone")) and identity.get("phone") == req_phone
-    email_ok = bool(identity.get("email")) and identity.get("email") == req_email
-    if not (phone_ok or email_ok):
+    req_email = _request_email(data)
+    # Every channel proved at OTP must still match — not either/or.
+    if not identity.get("phone") and not identity.get("email"):
         return False
-    if identity.get("first_name") and identity["first_name"] != _norm_name(data.get("first_name")):
+    if identity.get("phone") and identity["phone"] != req_phone:
         return False
-    if identity.get("last_name") and identity["last_name"] != _norm_name(data.get("last_name")):
+    if identity.get("email") and identity["email"] != req_email:
+        return False
+    if identity.get("first_name") != _norm_name(data.get("first_name")):
+        return False
+    if identity.get("last_name") != _norm_name(data.get("last_name")):
+        return False
+    if str(identity.get("dob") or "").strip() != str(data.get("dob") or "").strip():
         return False
     return True
+
+
+def get_otp_bound_lookup_fields(
+    session_id: str, practice: str
+) -> Optional[dict[str, str]]:
+    """
+    Demographics/contacts for patient lookup — only what OTP stored.
+    Never trust request-supplied fields for binding lookups.
+    """
+    identity = redis_get(session_id, VERIFIED_IDENTITY_KEY)
+    if not identity or identity.get("practice") != practice:
+        return None
+    if not identity.get("phone") and not identity.get("email"):
+        return None
+    return {
+        "first_name": identity.get("first_name") or "",
+        "last_name": identity.get("last_name") or "",
+        "dob": str(identity.get("dob") or "").strip(),
+        "phone_number": identity.get("phone") or "",
+        "email": identity.get("email") or "",
+    }
 
 
 def bind_verified_patient(

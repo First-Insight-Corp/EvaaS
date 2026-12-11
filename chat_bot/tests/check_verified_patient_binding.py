@@ -1,6 +1,10 @@
 """Assert OTP→patient binding helpers reject cross-patient access."""
 import sys
+from pathlib import Path
 from types import ModuleType
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT.parents[0]))
 
 
 class _FakeRedis:
@@ -37,8 +41,29 @@ def main() -> None:
     }
     vp.store_otp_verified_identity(sid, practice, data)
     assert vp.identity_matches_request(sid, practice, data)
-    assert not vp.session_owns_patient(sid, practice, "999")
+    # email field alias used by get_customer_id_from_details UI
+    assert vp.identity_matches_request(
+        sid, practice, {**data, "email": "ada@example.com", "email_id": ""}
+    )
+    # Either-channel swap must fail: keep OTP phone, change email
+    bad = {**data, "email_id": "victim@example.com"}
+    assert not vp.identity_matches_request(sid, practice, bad)
+    # Victim demographics with attacker's OTP phone must fail
+    hijack = {
+        **data,
+        "first_name": "Victim",
+        "last_name": "Patient",
+        "dob": "02/02/1980",
+    }
+    assert not vp.identity_matches_request(sid, practice, hijack)
 
+    bound = vp.get_otp_bound_lookup_fields(sid, practice)
+    assert bound is not None
+    assert bound["email"] == "ada@example.com"
+    assert bound["phone_number"] == "5551234567"
+    assert bound["first_name"] == "ada"
+
+    assert not vp.session_owns_patient(sid, practice, "999")
     vp.bind_verified_patient(sid, "42", customer_id="c1")
     assert vp.session_owns_patient(sid, practice, "42")
     assert vp.session_owns_patient(sid, practice, 42)
@@ -46,6 +71,13 @@ def main() -> None:
     assert not vp.session_owns_patient(sid, "other_practice", "42")
     assert vp.otp_response_is_success(vp.OTP_SUCCESS)
     assert not vp.otp_response_is_success("Invalid OTP")
+
+    views = (ROOT / "views.py").read_text(encoding="utf-8", errors="replace")
+    start = views.find("def get_customer_id_from_details")
+    chunk = views[start : views.find("def get_customer_id_from_details_for_evaas", start)]
+    assert "get_otp_bound_lookup_fields" in chunk
+    assert 'data.get(\'first_name\'' not in chunk or "bound[" in chunk
+    assert "bound[\"first_name\"]" in chunk or "bound['first_name']" in chunk
     print("OK: verified patient binding checks passed")
 
 
