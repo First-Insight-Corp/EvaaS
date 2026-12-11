@@ -157,7 +157,8 @@ def get_practice_credentials(bot_id):
 
     # Send a GET request with parameters
     response = requests.get(url, params=params)
-    print(f'============================================================================CB_GetVendorsCredentialsFromBotID getting used!!!{bot_id} {response}')   
+    # Never log the credentials response body (vendor passwords).
+    api_logger.info("CB_GetVendorsCredentialsFromBotID status=%s bot_id=%s", response.status_code, bot_id)
 
     # Check if the request was successful
     if response.status_code == 200:
@@ -178,7 +179,7 @@ def get_vendor_credentials(bot_id):
 
     # Send a GET request with parameters
     response = requests.get(url, params=params)
-    print(f'============================================================================CB_GetVendorsCredentialsFromBotID getting used!!!')   
+    api_logger.info("CB_GetVendorsCredentialsFromBotID status=%s bot_id=%s", response.status_code, bot_id)
 
     # Check if the request was successful
     if response.status_code == 200:
@@ -914,8 +915,7 @@ def get_information(user_message, request, session_id, path):
 
     
     user_data = UserProfile.objects.filter(session_id=session_id).values('location_selected', 'provider_selected','appointment_reason_selection','DateOfBirth', 'FirstName', 'LastName', 'DateOfBirth','Email','PhoneNumber','PreferredDateOrTime').first()
-            
-    print(f"User data accessed :::: {user_data}")
+    # Do not log user_data — contains PHI (name, DOB, email, phone).
 
     # context.append({"role": "user", "content": user_message}) 
     
@@ -2537,14 +2537,9 @@ def chat_history_api(path_var , token,request):
 
     # Checking if the request was successful
     if response.status_code in (200, 201):  # 200 OK or 201 Created
-        # Parsing the JSON response
-        response_data = response.json()
-        print("Data sent successfully. Response:", response_data)
-        print("Response content:", response.text)
-        print("Status code:", response.status_code)
+        api_logger.info("CB_SaveChat ok status=%s messages=%s", response.status_code, len(data))
     else:
-        print(f"Failed to send data. Status code: {response.status_code}")
-        print("Response content:", response.text)
+        api_logger.error("CB_SaveChat failed status=%s", response.status_code)
 
 
 
@@ -2556,8 +2551,7 @@ def api_getCustomer_id(request,firstName,lastName,dob,phoneNumber,email):
     session_id = get_visitor_id_from_request(request) or "66af8813-cd41-4235-b9be-5712f6f96d6f"
     token = get_auth_maximEyes_credentials(session_id, path_var, request)
     tab_id = data.get('tab_id', '')
-    print("PPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPP")
-    print(firstName,lastName,dob,phoneNumber,email)
+    # Do not print demographics (PHI).
     # The URL of the API you want to call
     url = f"{base_url}api/Home/CB_GetCustomerIdFromDetails" 
 
@@ -2586,7 +2580,6 @@ def api_getCustomer_id(request,firstName,lastName,dob,phoneNumber,email):
     if response.status_code in (200, 201):  # 200 OK or 201 Created
         # Parsing the JSON response
         response_data = response.json()
-        print("Data sent successfully. Response:", response_data)
 
         if response_data:
             customer_id = str(response_data.get("customerId"))
@@ -2596,13 +2589,9 @@ def api_getCustomer_id(request,firstName,lastName,dob,phoneNumber,email):
             # data['customer_id']= response_data
             # data['user_id']= response_data
         else:
-            print("Details not found in Databse")
-
-        # print("Response content:", response.text)
-        # print("Status code:", response.status_code)
+            api_logger.info("CB_GetCustomerIdFromDetails: no match")
     else:
-        print(f"Failed to send data. Status code: {response.status_code}")
-        print("Response content:", response.text)
+        api_logger.error("CB_GetCustomerIdFromDetails failed status=%s", response.status_code)
 
 def get_Customer_id(request,token,firstName,lastName,dob,phoneNumber,email):
     # global customer_id
@@ -2611,8 +2600,7 @@ def get_Customer_id(request,token,firstName,lastName,dob,phoneNumber,email):
     path_var = data.get('path', '')
     # token = data.get('token','')
     # tab_id = data.get('tab_id', '')
-    print("PPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPP")
-    print(firstName,lastName,dob,phoneNumber,email)
+    # Do not print demographics (PHI).
     # The URL of the API you want to call
     url = f"{base_url}api/Home/CB_GetCustomerIdFromDetails" 
     
@@ -2641,7 +2629,6 @@ def get_Customer_id(request,token,firstName,lastName,dob,phoneNumber,email):
     if response.status_code in (200, 201):  # 200 OK or 201 Created
         # Parsing the JSON response
         response_data = response.json()
-        print("Response Customer id ::::::::::::::::::::::::", response_data)
 	
         if response_data:
             customer_id = str(response_data.get("customerId"))
@@ -2651,13 +2638,12 @@ def get_Customer_id(request,token,firstName,lastName,dob,phoneNumber,email):
             # data['customer_id']= response_data
             # data['user_id']= response_data
         else:
-            print("Details not found in Databse")
+            api_logger.info("CB_GetCustomerIdFromDetails: no match")
 	    
         # print("Response content:", response.text)
         # print("Status code:", response.status_code)
     else:
-        print(f"Failed to send data. Status code: {response.status_code}")
-        print("Response content:", response.text)
+        api_logger.error("CB_GetCustomerIdFromDetails failed status=%s", response.status_code)
 
   
 
@@ -3098,8 +3084,7 @@ def chatbot_view(request):
                 'location_selected', 'provider_selected', 'appointment_reason_selection', 
                 'DateOfBirth', 'FirstName', 'LastName', 'Email', 'PhoneNumber', 'PreferredDateOrTime'
             ).first()
-            error_logger.info(f"User Data: {user_data}", exc_info=True)
-            print(f"User Data: {user_data}")
+            # Do not log UserProfile rows — PHI.
 
 # --------------------------------------------------------------------------------------------------------------------------------------------
 # --------------------------------------------------------------------------------------------------------------------------------------------
@@ -3327,7 +3312,6 @@ def process_intent(intent_key, custom_message, session_id, user_data, request, a
         return JsonResponse({"response": f"history api calling :error is these {e}"})
 
     response = json.dumps(user_data)
-    print(f"User Data :: {user_data}")
     return JsonResponse({"response": response})
 
 
@@ -4012,7 +3996,7 @@ def get_patient_appointment_status(request):
     # Check if response status is 200 (OK)
     if response.status_code == 200:
         response_data = response.json()
-        print(f"Response data from get_appointments: {response_data}")
+        # Do not log appointment payloads (PHI).
 
         # Now, format the appointments into a structured message
         formatted_appointments = []
@@ -4568,7 +4552,7 @@ def get_patient_insurrance_details(request):
 
     if response.status_code == 200:
         response_data = response.json()
-        print(f"Response data from get_patient_insurrance_details ---------------->> {response_data}")
+        # Do not log insurance payloads (PHI).
         return JsonResponse({"response": response_data})
         # return f"Response data : {response_data}"
     else:
@@ -4709,7 +4693,7 @@ def get_user_chat_history(request):
 
     if response.status_code == 200:
         response_data = response.json()
-        print(f"Response data from get_user_chat_history ---------------->> {response_data}")
+        # Do not log chat history payloads (PHI).
         return JsonResponse({"response": response_data})
         # return f"Response data : {response_data}"
     else:
