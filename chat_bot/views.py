@@ -2499,9 +2499,9 @@ def chat_history_api(path_var , token,request):
 
     sessionIdVar = data[0].get("sessionId") or ""
     is_Evvas = bool(redis_get(sessionIdVar, f"is_Evvas_{sessionIdVar}", False))
-    bot_user_guid = redis_get(sessionIdVar, f"BotUserGuid_{sessionIdVar}", None)
-    # .NET API throws NullReference when BotUserGuid is null
-    bot_user_guid = bot_user_guid if bot_user_guid else ""
+    from chat_bot.Helper.parent_assertion import get_bound_bot_user_guid
+    # Only attach a parent-verified BotUserGuid; never one inferred from demographics.
+    bot_user_guid = get_bound_bot_user_guid(sessionIdVar) or ""
 
     for item in data:
         item["Is_Evvas"] = is_Evvas
@@ -3763,16 +3763,37 @@ def get_customer_id_from_details_for_evaas(request):
         # url = f"{base_url}api/Home/CB_GetCustomerIdFromDetails"
         url = f"{base_url}api/Users/CB_CreateOrGetCustomer"
         # url = "https://welcomeformchatbotapi.maximeyes.com/api/Home/CB_GetCustomerIdFromDetails"
+        from chat_bot.Helper.parent_assertion import (
+            verify_parent_assertion,
+            user_guid_from_claims,
+            bind_verified_bot_user,
+        )
+
+        # Only a parent-signed assertion may bind BotUserGuid. Demographics from the
+        # browser are not proof of identity and must not unlock chat history.
+        assertion = (
+            data.get("parent_assertion")
+            or data.get("assertion")
+            or request.headers.get("X-Evaa-User-Assertion")
+            or ""
+        )
+        claims = verify_parent_assertion(assertion)
+        verified_guid = user_guid_from_claims(claims) if claims else None
+        if verified_guid:
+            bind_verified_bot_user(session_id, verified_guid)
+
         try:
             response = requests.post(url, headers=headers, json=payload, params={'practiceName': practice})
             response.raise_for_status()
             try:
                 response_data = response.json()
-                # assigning customerId here
-                # customer_id = response_data.customerId;
-                botUserGuid = response_data.get('userGuid')
-                #request.session[f'customer_id_{tab_id}'] = botUserGuid
-                redis_set(session_id, f"BotUserGuid_{session_id}", botUserGuid)
+                # Do NOT bind response_data['userGuid'] from client-asserted demographics.
+                if verified_guid:
+                    response_data = dict(response_data)
+                    response_data["identityBound"] = True
+                else:
+                    response_data = dict(response_data)
+                    response_data["identityBound"] = False
             except ValueError:
                 return JsonResponse({"error": "Failed to parse JSON response."}, status=500)
             return JsonResponse(response_data)
@@ -4620,11 +4641,14 @@ def get_user_chat_history(request):
         print(f"Error fetching the practice or token: {e}")
         return JsonResponse({"error": "Failed to get practice token.","practice":practice}, status=500)
 
-    try:
-        BotUserGuid = redis_get(session_id, f"BotUserGuid_{session_id}")
-    except Exception as e:  
-        print(f"Error fetching BotUserGuid from Redis: {e}")
-        return JsonResponse({"error": "Failed to get BotUserGuid."}, status=500)
+    from chat_bot.Helper.parent_assertion import get_bound_bot_user_guid
+
+    BotUserGuid = get_bound_bot_user_guid(session_id)
+    if not BotUserGuid:
+        return JsonResponse(
+            {"error": "Verified EVAA identity required to read chat history."},
+            status=403,
+        )
     
     headers = {
         'Content-Type': 'application/json',

@@ -6509,7 +6509,9 @@ async function get_customer_id(jsonobj, practiceBusinessId) {
         practiceBusinessId: practiceBusinessId,
         path: this?.path?.value,
         tab_id: tab_id,
-        session_id: session_uuid?.value
+        session_id: session_uuid?.value,
+        // Parent must sign this; demographics alone cannot bind chat history.
+        parent_assertion: jsonobj.parentAssertion || jsonobj.assertion || jsonobj.idToken || ''
       },
       {
         headers: {
