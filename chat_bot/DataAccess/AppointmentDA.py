@@ -30,6 +30,7 @@ from chat_bot.Helper.verified_patient import (
     otp_attempts_blocked,
     record_otp_failure,
     clear_otp_failures,
+    bot_id_from_path,
 )
 
 def api_error_handler(func):
@@ -410,7 +411,14 @@ def validate_otp_api(request, session_id) -> JsonResponse:
     show_custom_message("Function call completed : validate_otp_api")
     if otp_response_is_success(response.text):
         clear_otp_failures(session_id, practice, data)
-        store_otp_verified_identity(session_id, practice, data)
+        account_id = vendor_info.get("accountId") or vendor_info.get("account_id") or ""
+        store_otp_verified_identity(
+            session_id,
+            practice,
+            data,
+            bot_id=bot_id,
+            account_id=str(account_id),
+        )
     else:
         record_otp_failure(session_id, practice, data)
         if otp_attempts_blocked(session_id, practice, data):
@@ -429,7 +437,9 @@ def get_patient_appointment_api(request, session_id) -> JsonResponse:
         return JsonResponse({"error": "Missing patient ID."}, status=400)
     
     practice, token, _ = get_practice_info(request, data['path'], session_id)
-    denied = deny_unbound_patient(session_id, practice, patient_id)
+    denied = deny_unbound_patient(
+        session_id, practice, patient_id, bot_id=bot_id_from_path(data.get("path", ""))
+    )
     if denied:
         return denied
     
@@ -465,7 +475,8 @@ def cancel_appointment_api(request, session_id) -> Dict[str, Any]:
     
     # Get practice information and token
     practice = data['path'].split('/')[-2]
-    if not session_owns_patient(session_id, practice, patient_id):
+    bot_id = bot_id_from_path(data.get("path", ""))
+    if not session_owns_patient(session_id, practice, patient_id, bot_id=bot_id):
         error_logger.error(
             "Cancel blocked: session is not bound to this patient after OTP",
             extra={"patient_id": patient_id, "practice": practice},
@@ -567,7 +578,9 @@ def delete_insurance_api(request, session_id) -> JsonResponse:
     logger.info('Inside delete_insurance_UI function')
     
     practice, token, practice_name = get_practice_info(request, path, session_id)
-    denied = deny_unbound_customer(session_id, practice, customer_id)
+    denied = deny_unbound_customer(
+        session_id, practice, customer_id, bot_id=bot_id_from_path(path)
+    )
     if denied:
         return denied
     if not WfmInsuranceId:
@@ -602,7 +615,9 @@ def save_insurance_maximeyes_api(request, session_id) -> JsonResponse:
     logger.info('Inside save_insurance_maximeyes_api function')
     
     practice, token, practice_name = get_practice_info(request, path,session_id)
-    denied = deny_unbound_customer(session_id, practice, ptCustomerId)
+    denied = deny_unbound_customer(
+        session_id, practice, ptCustomerId, bot_id=bot_id_from_path(path)
+    )
     if denied:
         return denied
     

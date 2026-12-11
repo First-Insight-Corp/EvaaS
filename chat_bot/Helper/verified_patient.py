@@ -26,13 +26,37 @@ def _norm_name(value: Optional[str]) -> str:
     return (value or "").strip().lower()
 
 
-def store_otp_verified_identity(session_id: str, practice: str, data: dict[str, Any]) -> None:
-    """Call only after OTP validation succeeds. Does not yet bind patient_id."""
+def bot_id_from_path(path: str) -> str:
+    parts = [p for p in (path or "").split("/") if p]
+    return parts[-1] if parts else ""
+
+
+def get_verified_identity(session_id: str) -> Optional[dict[str, Any]]:
+    identity = redis_get(session_id, VERIFIED_IDENTITY_KEY)
+    return identity if isinstance(identity, dict) else None
+
+
+def store_otp_verified_identity(
+    session_id: str,
+    practice: str,
+    data: dict[str, Any],
+    *,
+    bot_id: str,
+    account_id: str,
+) -> None:
+    """Call only after OTP validation succeeds. Does not yet bind patient_id.
+
+    Scoped to bot_id/account_id used for OTP — not the client path label alone.
+    """
+    if not bot_id or not account_id:
+        raise ValueError("OTP identity requires bot_id and account_id")
     redis_set(
         session_id,
         VERIFIED_IDENTITY_KEY,
         {
             "practice": practice,
+            "bot_id": str(bot_id),
+            "account_id": str(account_id),
             "phone": _norm_phone(data.get("phone_number")),
             "email": _norm_email(data.get("email_id") or data.get("email")),
             "first_name": _norm_name(data.get("first_name")),
@@ -49,9 +73,24 @@ def _request_email(data: dict[str, Any]) -> str:
     return _norm_email(data.get("email_id") or data.get("email"))
 
 
-def identity_matches_request(session_id: str, practice: str, data: dict[str, Any]) -> bool:
-    identity = redis_get(session_id, VERIFIED_IDENTITY_KEY)
-    if not identity or identity.get("practice") != practice:
+def _identity_scoped_to_request(
+    identity: dict[str, Any], practice: str, bot_id: Optional[str]
+) -> bool:
+    """Ownership is scoped to the OTP bot/account, not a re-pointable path label."""
+    if bot_id is not None and str(bot_id):
+        return str(identity.get("bot_id") or "") == str(bot_id)
+    # Legacy fallback only when bot_id is unavailable.
+    return identity.get("practice") == practice
+
+
+def identity_matches_request(
+    session_id: str,
+    practice: str,
+    data: dict[str, Any],
+    bot_id: Optional[str] = None,
+) -> bool:
+    identity = get_verified_identity(session_id)
+    if not identity or not _identity_scoped_to_request(identity, practice, bot_id):
         return False
     req_phone = _norm_phone(data.get("phone_number"))
     req_email = _request_email(data)
@@ -72,14 +111,14 @@ def identity_matches_request(session_id: str, practice: str, data: dict[str, Any
 
 
 def get_otp_bound_lookup_fields(
-    session_id: str, practice: str
+    session_id: str, practice: str, bot_id: Optional[str] = None
 ) -> Optional[dict[str, str]]:
     """
     Demographics/contacts for patient lookup — only what OTP stored.
     Never trust request-supplied fields for binding lookups.
     """
-    identity = redis_get(session_id, VERIFIED_IDENTITY_KEY)
-    if not identity or identity.get("practice") != practice:
+    identity = get_verified_identity(session_id)
+    if not identity or not _identity_scoped_to_request(identity, practice, bot_id):
         return None
     if not identity.get("phone") and not identity.get("email"):
         return None
@@ -95,7 +134,7 @@ def get_otp_bound_lookup_fields(
 def bind_verified_patient(
     session_id: str, patient_id: Any, customer_id: Any = None
 ) -> None:
-    identity = redis_get(session_id, VERIFIED_IDENTITY_KEY) or {}
+    identity = get_verified_identity(session_id) or {}
     if not identity:
         return
     identity["patient_id"] = str(patient_id) if patient_id not in (None, "") else None
@@ -104,9 +143,26 @@ def bind_verified_patient(
     redis_set(session_id, VERIFIED_IDENTITY_KEY, identity)
 
 
-def session_owns_patient(session_id: str, practice: str, patient_id: Any) -> bool:
-    identity = redis_get(session_id, VERIFIED_IDENTITY_KEY)
-    if not identity or identity.get("practice") != practice:
+def credentials_match_verified_identity(
+    session_id: str, account_id: Any
+) -> bool:
+    """True if no OTP binding, or auth account matches the OTP-bound practice."""
+    identity = get_verified_identity(session_id)
+    if not identity or not identity.get("account_id"):
+        return True
+    if account_id in (None, ""):
+        return False
+    return str(identity["account_id"]) == str(account_id)
+
+
+def session_owns_patient(
+    session_id: str,
+    practice: str,
+    patient_id: Any,
+    bot_id: Optional[str] = None,
+) -> bool:
+    identity = get_verified_identity(session_id)
+    if not identity or not _identity_scoped_to_request(identity, practice, bot_id):
         return False
     verified = identity.get("patient_id")
     if verified in (None, ""):
@@ -114,17 +170,27 @@ def session_owns_patient(session_id: str, practice: str, patient_id: Any) -> boo
     return str(verified) == str(patient_id)
 
 
-def deny_unbound_patient(session_id: str, practice: str, patient_id: Any):
-    if session_owns_patient(session_id, practice, patient_id):
+def deny_unbound_patient(
+    session_id: str,
+    practice: str,
+    patient_id: Any,
+    bot_id: Optional[str] = None,
+):
+    if session_owns_patient(session_id, practice, patient_id, bot_id=bot_id):
         return None
     from django.http import JsonResponse
 
     return JsonResponse({"error": "Not authorized for this patient."}, status=403)
 
 
-def session_owns_customer(session_id: str, practice: str, customer_id: Any) -> bool:
-    identity = redis_get(session_id, VERIFIED_IDENTITY_KEY)
-    if not identity or identity.get("practice") != practice:
+def session_owns_customer(
+    session_id: str,
+    practice: str,
+    customer_id: Any,
+    bot_id: Optional[str] = None,
+) -> bool:
+    identity = get_verified_identity(session_id)
+    if not identity or not _identity_scoped_to_request(identity, practice, bot_id):
         return False
     verified = identity.get("customer_id")
     if verified in (None, ""):
@@ -132,8 +198,13 @@ def session_owns_customer(session_id: str, practice: str, customer_id: Any) -> b
     return str(verified) == str(customer_id)
 
 
-def deny_unbound_customer(session_id: str, practice: str, customer_id: Any):
-    if session_owns_customer(session_id, practice, customer_id):
+def deny_unbound_customer(
+    session_id: str,
+    practice: str,
+    customer_id: Any,
+    bot_id: Optional[str] = None,
+):
+    if session_owns_customer(session_id, practice, customer_id, bot_id=bot_id):
         return None
     from django.http import JsonResponse
 

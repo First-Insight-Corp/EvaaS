@@ -196,8 +196,23 @@ def get_auth_maximEyes_credentials(session_id, path, request):
     bindings_key = "practices_bot_bindings"
 
     try:
+        from chat_bot.Helper.verified_patient import get_verified_identity
+
         practices_dictionary = redis_get(session_id, "practices_dictionary") or {}
         bot_bindings = redis_get(session_id, bindings_key) or {}
+        identity = get_verified_identity(session_id) or {}
+        bound_bot = identity.get("bot_id")
+
+        # After OTP, do not let the client re-point the practice label to another
+        # bot's credentials (same patient numbers are not the same people).
+        if bound_bot and str(bound_bot) != str(bot_id):
+            error_logger.error(
+                "Credential re-point blocked: verified bot=%s request bot=%s practice=%s",
+                bound_bot,
+                bot_id,
+                practice,
+            )
+            raise PermissionError("OTP identity is bound to a different practice bot")
 
         # Cache is keyed by the URL base segment (practice), but credentials are
         # fetched for bot_id. Reject a hit unless it was stored for this bot.
@@ -2651,6 +2666,8 @@ def get_practice_token(session_id, practice, request) -> str:
     """
         Get authentication token using vendor and account credentials.
     """
+    from chat_bot.Helper.verified_patient import credentials_match_verified_identity
+
     auth_url = f"{base_url}Authenticate"
     practices_dictionary = redis_get(session_id, 'practices_dictionary')
 
@@ -2663,6 +2680,14 @@ def get_practice_token(session_id, practice, request) -> str:
 
     except Exception as e:
         error_logger.error(f"An error occurred: 1 {e}", exc_info=True)
+
+    if auth_payload and not credentials_match_verified_identity(
+        session_id, auth_payload.get("accountId")
+    ):
+        error_logger.error(
+            "Token blocked: credential accountId does not match OTP-bound practice"
+        )
+        return "Authentication failed: practice mismatch"
 
     headers = {'Content-Type': 'application/json'}
     
@@ -2685,6 +2710,8 @@ def get_practice_token(session_id, practice, request) -> str:
 
 
 def get_welcomeform_token(practice, request, session_id) -> str:
+    from chat_bot.Helper.verified_patient import credentials_match_verified_identity
+
     auth_url = f"{base_url}Authenticate"
 
     dictv = redis_get(session_id, 'practices_dictionary')
@@ -2704,6 +2731,12 @@ def get_welcomeform_token(practice, request, session_id) -> str:
 
     if not auth_payload:
         error_logger.error("WelcomeformAPI payload not found")
+        return None
+
+    if not credentials_match_verified_identity(session_id, auth_payload.get("accountId")):
+        error_logger.error(
+            "Welcomeform token blocked: accountId does not match OTP-bound practice"
+        )
         return None
 
     headers = {'Content-Type': 'application/json'}
@@ -3362,8 +3395,10 @@ def get_optical_order_status_ui(request):
         if not patient_number:
             return JsonResponse({"response": "No Optical order data found for this patient (patient doesn't exist)."}, status=400)
 
-        from chat_bot.Helper.verified_patient import deny_unbound_patient
-        denied = deny_unbound_patient(session_id, practice, patient_number)
+        from chat_bot.Helper.verified_patient import deny_unbound_patient, bot_id_from_path
+        denied = deny_unbound_patient(
+            session_id, practice, patient_number, bot_id=bot_id_from_path(path)
+        )
         if denied:
             return denied
 
@@ -3625,11 +3660,13 @@ def get_customer_id_from_details(request):
             identity_matches_request,
             bind_verified_patient,
             get_otp_bound_lookup_fields,
+            bot_id_from_path,
         )
-        if not identity_matches_request(session_id, practice, data):
+        bot_id = bot_id_from_path(path)
+        if not identity_matches_request(session_id, practice, data, bot_id=bot_id):
             return JsonResponse({"error": "OTP verification required."}, status=403)
         # Lookup/bind only with OTP-proved fields — ignore client demographics/contacts.
-        bound = get_otp_bound_lookup_fields(session_id, practice)
+        bound = get_otp_bound_lookup_fields(session_id, practice, bot_id=bot_id)
         if not bound:
             return JsonResponse({"error": "OTP verification required."}, status=403)
         # token = get_welcomeform_token(practice, request)
@@ -3972,8 +4009,10 @@ def get_patient_appointment_status(request):
         all_appointments_str = "User Not Found, Failed to get appointment."
         return JsonResponse({"response": all_appointments_str})
 
-    from chat_bot.Helper.verified_patient import deny_unbound_patient
-    denied = deny_unbound_patient(session_id, practice, patient_id)
+    from chat_bot.Helper.verified_patient import deny_unbound_patient, bot_id_from_path
+    denied = deny_unbound_patient(
+        session_id, practice, patient_id, bot_id=bot_id_from_path(path)
+    )
     if denied:
         return denied
 
@@ -4218,21 +4257,29 @@ def sync_insurance_data(request):
     from chat_bot.Helper.verified_patient import (
         deny_unbound_customer,
         deny_unbound_patient,
-        VERIFIED_IDENTITY_KEY,
+        bot_id_from_path,
+        get_verified_identity,
     )
 
+    bot_id = bot_id_from_path(path)
     client_customer_id = data.get("pt_customerID") or data.get("ptCustomerId") or data.get("customer_id")
     client_patient_number = data.get("patientNumber")
-    denied = deny_unbound_customer(session_id, practice, client_customer_id)
+    denied = deny_unbound_customer(
+        session_id, practice, client_customer_id, bot_id=bot_id
+    )
     if denied:
         return denied
     if client_patient_number not in (None, "", "None"):
-        denied = deny_unbound_patient(session_id, practice, client_patient_number)
+        denied = deny_unbound_patient(
+            session_id, practice, client_patient_number, bot_id=bot_id
+        )
         if denied:
             return denied
 
     # Force server-bound ids — never write using attacker-chosen patient keys.
-    identity = redis_get(session_id, VERIFIED_IDENTITY_KEY) or {}
+    identity = get_verified_identity(session_id) or {}
+    if identity.get("bot_id") and str(identity["bot_id"]) != str(bot_id):
+        return JsonResponse({"error": "Not authorized for this practice."}, status=403)
     bound_customer_id = identity.get("customer_id")
     bound_patient_id = identity.get("patient_id")
     if not bound_customer_id:
@@ -4528,8 +4575,10 @@ def get_patient_insurrance_details(request):
     if not customer_id:
         return JsonResponse({"error": "Missing patient ID."}, status=400)
 
-    from chat_bot.Helper.verified_patient import deny_unbound_customer
-    denied = deny_unbound_customer(session_id, practice, customer_id)
+    from chat_bot.Helper.verified_patient import deny_unbound_customer, bot_id_from_path
+    denied = deny_unbound_customer(
+        session_id, practice, customer_id, bot_id=bot_id_from_path(path)
+    )
     if denied:
         return denied
 
