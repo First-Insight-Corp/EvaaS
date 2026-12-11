@@ -121,13 +121,29 @@ OTP_ATTEMPT_WINDOW_SECONDS = 15 * 60
 
 
 def _otp_attempt_keys(session_id: str, practice: str, data: dict[str, Any]) -> tuple[str, str]:
+    # practice is ignored: path labels are attacker-controlled and do not change
+    # which OTP the backend validates — keying on them resets the guess budget.
+    del practice
     recipient = _norm_phone(data.get("phone_number")) or _norm_email(
         data.get("email_id") or data.get("email")
     ) or "unknown"
     return (
-        f"otp_fail_session:{session_id}:{practice}",
-        f"otp_fail_recipient:{practice}:{recipient}",
+        f"otp_fail_session:{session_id}",
+        f"otp_fail_recipient:{recipient}",
     )
+
+
+def _bump_otp_failure(key: str) -> int:
+    """Atomically increment a failure counter (add+incr; avoids get/set races)."""
+    from django.core.cache import cache
+
+    if cache.add(key, 1, timeout=OTP_ATTEMPT_WINDOW_SECONDS):
+        return 1
+    try:
+        return int(cache.incr(key))
+    except ValueError:
+        cache.set(key, 1, timeout=OTP_ATTEMPT_WINDOW_SECONDS)
+        return 1
 
 
 def otp_attempts_blocked(session_id: str, practice: str, data: dict[str, Any]) -> bool:
@@ -140,10 +156,8 @@ def otp_attempts_blocked(session_id: str, practice: str, data: dict[str, Any]) -
 
 
 def record_otp_failure(session_id: str, practice: str, data: dict[str, Any]) -> None:
-    from django.core.cache import cache
-
     for key in _otp_attempt_keys(session_id, practice, data):
-        cache.set(key, int(cache.get(key) or 0) + 1, timeout=OTP_ATTEMPT_WINDOW_SECONDS)
+        _bump_otp_failure(key)
 
 
 def clear_otp_failures(session_id: str, practice: str, data: dict[str, Any]) -> None:
