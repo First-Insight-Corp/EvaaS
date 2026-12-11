@@ -14653,7 +14653,8 @@ Yes, but there is not guarantee if you get appointment or not.
             data: JSON.stringify({
               input: "token",
               path: this.path,
-              WfmInsuranceId: WfmInsuranceId
+              WfmInsuranceId: WfmInsuranceId,
+              customer_id: this.customerId
             }),
             contentType: 'application/json; charset=utf-8',
             dataType: 'json',
