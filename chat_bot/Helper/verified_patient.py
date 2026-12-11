@@ -92,6 +92,24 @@ def deny_unbound_patient(session_id: str, practice: str, patient_id: Any):
     return JsonResponse({"error": "Not authorized for this patient."}, status=403)
 
 
+def session_owns_customer(session_id: str, practice: str, customer_id: Any) -> bool:
+    identity = redis_get(session_id, VERIFIED_IDENTITY_KEY)
+    if not identity or identity.get("practice") != practice:
+        return False
+    verified = identity.get("customer_id")
+    if verified in (None, ""):
+        return False
+    return str(verified) == str(customer_id)
+
+
+def deny_unbound_customer(session_id: str, practice: str, customer_id: Any):
+    if session_owns_customer(session_id, practice, customer_id):
+        return None
+    from django.http import JsonResponse
+
+    return JsonResponse({"error": "Not authorized for this patient."}, status=403)
+
+
 def otp_response_is_success(response_text: str) -> bool:
     text = (response_text or "").strip().strip('"')
     return text == OTP_SUCCESS or OTP_SUCCESS in text

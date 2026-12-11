@@ -3374,11 +3374,15 @@ def get_optical_order_status_ui(request):
         if not patient_number:
             return JsonResponse({"response": "No Optical order data found for this patient (patient doesn't exist)."}, status=400)
 
+        from chat_bot.Helper.verified_patient import deny_unbound_patient
+        denied = deny_unbound_patient(session_id, practice, patient_number)
+        if denied:
+            return denied
+
         # Construct the external API URL
         url = f"{base_url}api/Appointment/CB_GetOpticalOrderStatus?patientNumber={patient_number}"
 
         bearer_token =get_welcomeform_token(practice, request, session_id)
-        print(f"Bearer token here ::::: {bearer_token}")
         headers = {
             "Authorization": f"Bearer {bearer_token}",
         }
@@ -4508,6 +4512,11 @@ def get_patient_insurrance_details(request):
 
     if not customer_id:
         return JsonResponse({"error": "Missing patient ID."}, status=400)
+
+    from chat_bot.Helper.verified_patient import deny_unbound_customer
+    denied = deny_unbound_customer(session_id, practice, customer_id)
+    if denied:
+        return denied
 
     headers = {
         'Content-Type': 'application/json',
