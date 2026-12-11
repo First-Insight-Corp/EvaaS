@@ -25,6 +25,7 @@ from chat_bot.Helper.verified_patient import (
     store_otp_verified_identity,
     otp_response_is_success,
     deny_unbound_patient,
+    deny_unbound_customer,
     session_owns_patient,
 )
 
@@ -509,19 +510,55 @@ def cancel_appointment_api(request, session_id) -> Dict[str, Any]:
 
 
 
+def _insurance_id_belongs_to_customer(token: str, customer_id: Any, wfm_insurance_id: Any) -> bool:
+    """Confirm the WelcomeForm insurance row is listed for the OTP-bound customer."""
+    try:
+        response = requests.get(
+            f"{base_url}api/Insurance/CB_GetWelcomeFormInsuranceData?patientNumber={customer_id}",
+            headers=get_headers(token),
+            timeout=30,
+        )
+        if response.status_code != 200:
+            return False
+        rows = response.json()
+        if not isinstance(rows, list):
+            return False
+        target = str(wfm_insurance_id)
+        for item in rows:
+            if not isinstance(item, dict):
+                continue
+            for key in (
+                "welcomeform_Insurace_Data_ID",
+                "welcomeform_Insurance_Data_ID",
+                "wfmInsuranceId",
+                "WFMInsuranceId",
+                "id",
+            ):
+                if key in item and str(item.get(key)) == target:
+                    return True
+        return False
+    except Exception:
+        return False
+
+
 @api_error_handler
 def delete_insurance_api(request, session_id) -> JsonResponse:
     data = json.loads(request.body.decode('utf-8'))
     path = data['path']
     WfmInsuranceId = data.get('WfmInsuranceId', 0)
-    # session_id = data['session_id']
-    # data = json.loads(request.body.decode('utf-8'))
-    # session_id = data.get('session_id', '')
+    customer_id = data.get('customer_id') or data.get('ptCustomerId') or data.get('customerId')
     
     log_event(path, "Function call : delete_insurance_UI", 2513, session_id)
     logger.info('Inside delete_insurance_UI function')
     
     practice, token, practice_name = get_practice_info(request, path, session_id)
+    denied = deny_unbound_customer(session_id, practice, customer_id)
+    if denied:
+        return denied
+    if not WfmInsuranceId:
+        return JsonResponse({"error": "Missing insurance id."}, status=400)
+    if not _insurance_id_belongs_to_customer(token, customer_id, WfmInsuranceId):
+        return JsonResponse({"error": "Not authorized for this insurance record."}, status=403)
     
     response = requests.get(
         f"{base_url}api/Insurance/CB_DeleteInsurance?WFMInsuranceId={WfmInsuranceId}",
@@ -533,7 +570,6 @@ def delete_insurance_api(request, session_id) -> JsonResponse:
     
     if response.status_code == 200:
         response_text = response.text.strip()
-        print(f"Response text from delete_insurance_api ---------------->> {response_text}")
         return JsonResponse({"response": response_text})
     else:
         return JsonResponse({"error": "Failed to delete Insurance."}, status=500)
@@ -542,15 +578,18 @@ def delete_insurance_api(request, session_id) -> JsonResponse:
 def save_insurance_maximeyes_api(request, session_id) -> JsonResponse:
     data = json.loads(request.body.decode('utf-8'))
     path = data['path']
-    ptCustomerId = int(data['ptCustomerId'])
-    # session_id = data['session_id']
-    # data = json.loads(request.body.decode('utf-8'))
-    # session_id = data.get('session_id', '')
+    ptCustomerId = data.get('ptCustomerId')
+    if ptCustomerId in (None, ""):
+        return JsonResponse({"error": "Missing customer id."}, status=400)
+    ptCustomerId = int(ptCustomerId)
     
     log_event(path, "Function call : save_insurance_maximeyes_api", 2513, session_id)
     logger.info('Inside save_insurance_maximeyes_api function')
     
     practice, token, practice_name = get_practice_info(request, path,session_id)
+    denied = deny_unbound_customer(session_id, practice, ptCustomerId)
+    if denied:
+        return denied
     
     response = requests.post(
         f"{base_url}api/Insurance/CB_SyncInsurranceToMaximEyes?ptCustomerId={ptCustomerId}",
@@ -562,10 +601,9 @@ def save_insurance_maximeyes_api(request, session_id) -> JsonResponse:
     
     if response.status_code == 200:
         response_text = response.text.strip()
-        print(f"Response text from save_insurance_maximeyes_api ---------------->> {response_text}")
         return JsonResponse({"response": response_text})
     else:
-        return JsonResponse({"error": "Failed to delete Insurance."}, status=500)
+        return JsonResponse({"error": "Failed to sync Insurance."}, status=500)
 
 
 
