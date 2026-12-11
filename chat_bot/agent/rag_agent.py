@@ -1,4 +1,3 @@
-import httpx
 from langchain_openai import ChatOpenAI
 from langchain_core.messages import HumanMessage, AIMessage, SystemMessage
 # from langchain.memory import ConversationBufferMemory      # for chat history and chat context importing
@@ -603,7 +602,7 @@ llm = ChatOpenAI(
     model="gpt-4o",
     temperature=0.1,
     openai_api_key=OPENAI_API_KEY,
-    http_client=httpx.Client(verify=False),
+    # Default TLS verification (do not set verify=False — that exposes API keys and PHI to MITM).
 )
 
 
