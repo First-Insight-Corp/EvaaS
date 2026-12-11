@@ -368,20 +368,12 @@ def update_chat_history(request, session_id, role, content):
 
     log_event(path, "Function call : update_chat_history", 1378, session_id)
     history = get_chat_history_1(request, session_id)
-    print("================================================================================================================")
-    print(f"Got our history here ::::::::::::::::::::::::::::::::::::{session_id}::::::::::::::::::::::::::::::::::::::::::::: {history}")
-    print("================================================================================================================")
+    # Do not log chat history contents — may include PHI and ends up in rotated/shipped logs.
 
     history.append({"role": role, "content": content})
     
     # request.session[f"history_{session_id}"] = history
     redis_set(session_id, f"history_{session_id}", history)
-
-    # test = request.session.get(f"history_{session_id}")
-    test = redis_get(session_id, f"history_{session_id}")
-    print("================================================================================================================")
-    print(f"Got our history here ::::::::::::::::::::::::::::::::::::{session_id}::::::::::::::::::::::::::::::::::::::::::::: {test}")
-    print("================================================================================================================")
 
     # request.session.modified = True  # Ensure changes are saved
     log_event(path, "Function call Completed : update_chat_history", 1383, session_id)
@@ -400,13 +392,12 @@ def get_information(user_message, request, session_id, path):
 
     log_event(path, "Inside 1: get_information", 1400, session_id)
 
-    context = get_chat_history_1(request, session_id) 
-    error_logger.error(f'context in get info : {context}', exc_info=True)
-    # user_data = UserProfile.objects.filter(session_id=session_id)
+    context = get_chat_history_1(request, session_id)
+    # Never log full conversation context or user profile rows (PHI).
     user_data = UserProfile.objects.filter(session_id=session_id).values()
     
     print(f"Session ID in chatbot_view: 3 {session_id}")
-    print(f"User data in get_information :: {user_data}")
+    print(f"User data rows in get_information: {user_data.count() if hasattr(user_data, 'count') else 'ok'}")
 
     product = path.split('/')[-2]
 
@@ -1707,14 +1698,13 @@ def homeSessionApi(request):
     # redis_set(session_id, 'practices_dictionary', {}) 
     api_logger.info("==== BEFORE TOKEN CALL ====")
     api_logger.info(f"SESSION ID: {session_id}")
-    api_logger.info(f"PRACTICES DICT BEFORE: {redis_get(session_id, 'practices_dictionary')}")
+    # Do not log practices_dictionary — it holds vendor credentials.
 
     # request.session['website_id'] = website_id  # Store website ID in session
     redis_set(session_id, 'website_id', website_id)
 
     token = get_auth_maximEyes_credentials(session_id, path, request)
     api_logger.info("==== AFTER TOKEN CALL ====")
-    api_logger.info(f"PRACTICES DICT AFTER: {redis_get(session_id, 'practices_dictionary')}")
 
 
 
@@ -2511,8 +2501,8 @@ def chat_history_api(path_var , token,request):
         item["LLM_TOKEN_IN"] = int(item.get("LLM_TOKEN_IN") or 0)
         item["LLM_TOKEN_OUT"] = int(item.get("LLM_TOKEN_OUT") or 0)
     l.clear()
-    # api_logger.info("data sent is ",data,"token = ",token,"\npractice = ",path_var)
-    api_logger.info(f"chat_history_api(): data sent is {data}\n{headers}\n{bot_id}")
+    # Do not log chat payloads or Authorization headers (PHI / bearer tokens).
+    api_logger.info("chat_history_api(): saving %s messages bot_id=%s", len(data), bot_id)
     response = None
     try:
         response = requests.post(url, json=data, headers=headers, timeout=60)
@@ -2669,7 +2659,6 @@ def get_practice_token(session_id, practice, request) -> str:
     """
         Get authentication token using vendor and account credentials.
     """
-    print("Get practice authentication token")
     auth_url = f"{base_url}Authenticate"
     practices_dictionary = redis_get(session_id, 'practices_dictionary')
 
@@ -2682,7 +2671,6 @@ def get_practice_token(session_id, practice, request) -> str:
 
     except Exception as e:
         error_logger.error(f"An error occurred: 1 {e}", exc_info=True)
-        print(f"Error in authentication :: {e}")
 
     headers = {'Content-Type': 'application/json'}
     
@@ -2693,10 +2681,9 @@ def get_practice_token(session_id, practice, request) -> str:
         # Handling plain text response
         token = auth_response.text.strip()
         if token:  # Check if the response contains a token
-            print(f"Token fetched successfully: {token}")
+            # Never print bearer tokens into application logs.
             return token
         else:
-            print(f"Token fetched failed")
             return "Failed to fetch token: Empty response"
     except requests.RequestException as e:
         return f"Authentication failed: {str(e)}"
@@ -2710,8 +2697,7 @@ def get_welcomeform_token(practice, request, session_id) -> str:
 
     dictv = redis_get(session_id, 'practices_dictionary')
 
-    api_logger.info(f"SESSION: {session_id}")
-    api_logger.info(f"PRACTICES DICT IN TOKEN: {dictv}")
+    api_logger.info("Resolving welcomeform token for practice=%s session=%s", practice, session_id)
 
     if not dictv or practice not in dictv:
         error_logger.error("practices_dictionary is EMPTY or missing practice")
@@ -2734,7 +2720,7 @@ def get_welcomeform_token(practice, request, session_id) -> str:
         response = requests.post(auth_url, json=auth_payload, headers=headers)
         response.raise_for_status()
 
-        api_logger.info("TOKEN API SUCCESS")
+        api_logger.info("TOKEN API SUCCESS practice=%s", practice)
 
         return response.text
 
@@ -3467,7 +3453,6 @@ def save_user_ratings(request):
         token=get_welcomeform_token(practice, request, session_id)
         practice_token = get_practice_token(session_id, practice, request)
 
-        print("token",token)
         print("&"*50)
     
         headers = {
