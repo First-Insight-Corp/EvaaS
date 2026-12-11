@@ -192,42 +192,36 @@ from chat_bot.get_practices import PracticeDetails
 def get_auth_maximEyes_credentials(session_id, path, request):
     practice = path.split('/')[-2]
     bot_id = path.split('/')[-1]
+    bindings_key = "practices_bot_bindings"
 
     try:
-        practices_dictionary = redis_get(session_id, 'practices_dictionary')
+        practices_dictionary = redis_get(session_id, "practices_dictionary") or {}
+        bot_bindings = redis_get(session_id, bindings_key) or {}
 
-        api_logger.info("==== STEP 1 ====")
-        api_logger.info(f"SESSION: {session_id}")
-        api_logger.info(f"DICT BEFORE: {practices_dictionary}")
-
-        # 🔥 FIX: handle empty properly
-        if not practices_dictionary or practice not in practices_dictionary:
-
-            api_logger.info("Practices dictionary missing -> fetching from API")
-
+        # Cache is keyed by the URL base segment (practice), but credentials are
+        # fetched for bot_id. Reject a hit unless it was stored for this bot.
+        cache_miss = practice not in practices_dictionary
+        bot_mismatch = bot_bindings.get(practice) != bot_id
+        if cache_miss or bot_mismatch:
+            api_logger.info(
+                "Fetching practice credentials bot_id=%s practice=%s reason=%s",
+                bot_id,
+                practice,
+                "missing" if cache_miss else "bot_mismatch",
+            )
             status, cred = get_practice_credentials(bot_id)
-            api_logger.info("==== STEP 2 ====")
-            api_logger.info(f"STATUS: {status}")
-            api_logger.info(f"CRED: {cred}")
 
             if status == 200:
-                obj = PracticeDetails(cred)
-                prac_obj = obj.l
-
-                # 🔥 IMPORTANT FIX
-                practices_dictionary = practices_dictionary or {}
+                prac_obj = PracticeDetails(cred).l
                 practices_dictionary[practice] = prac_obj
-                api_logger.info("==== STEP 3 BEFORE SET ====")
-                api_logger.info(f"practice: {practice}")
-                api_logger.info(f"data going to set: {prac_obj}")
-
-                redis_set(session_id, 'practices_dictionary', practices_dictionary)
-
-                api_logger.info("==== STEP 4 AFTER SET ====")
-                api_logger.info(redis_get(session_id, 'practices_dictionary'))
-
+                bot_bindings[practice] = bot_id
+                redis_set(session_id, "practices_dictionary", practices_dictionary)
+                redis_set(session_id, bindings_key, bot_bindings)
             else:
-                error_logger.error(f"Credentials fetch failed: {status}, {cred}")
+                # Do not log raw credential payloads.
+                error_logger.error(
+                    "Credentials fetch failed: status=%s bot_id=%s", status, bot_id
+                )
 
         return get_practice_token(session_id, practice, request)
 
