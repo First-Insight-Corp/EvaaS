@@ -6,78 +6,16 @@ from .delay_config import log_event
 from chat_bot.config import base_url
 
 ## getting authentication token
+# Vendor credentials must come from CB_GetVendorsCredentialsFromBotID or env — never hardcode here.
 
 # def get_practice_token(practice) -> str:
-#     """
-#         Get authentication token using vendor and account credentials.
-#     """
-#     print("Get practice authentication token")
+#     """Legacy helper removed: do not embed vendor passwords in source."""
 #     auth_url = "https://aiassistant2.eyeclinic.ai:444/AuthenticateV2"
-
-#     auth_payload = None
-
-#     practices_dictionary = {
-#         "REMOVED_WELCOMEFORM_SECRET":[
-            
-#                 {
-#                     "vendorName": "MaximEyesIO",
-#                     "accountId": "REMOVED_WELCOMEFORM_SECRET",
-#                     "vendorId": "REMOVED_WELCOMEFORM_SECRET",
-#                     "vendorPassword": "REMOVED_WELCOMEFORM_SECRET",
-#                     "accountPassword": "REMOVED_WELCOMEFORM_SECRET"
-#                 },
-#                 {
-#                     "vendorName": "Chatbot",
-#                     "accountId": "REMOVED_WELCOMEFORM_SECRET",
-#                     "vendorId": "REMOVED_WELCOMEFORM_SECRET",
-#                     "vendorPassword": "REMOVED_WELCOMEFORM_SECRET",
-#                     "accountPassword": "REMOVED_WELCOMEFORM_SECRET"
-#                 },
-#                 {
-#                     "vendorName": "WelcomeformAPI",
-#                     "accountId": "REMOVED_WELCOMEFORM_SECRET",
-#                     "vendorId": "REMOVED_WELCOMEFORM_SECRET",
-#                     "vendorPassword": "REMOVED_WELCOMEFORM_SECRET",
-#                     "accountPassword": ""
-#                 }
-#         ],
-#         "sebia": [
-#                 {
-#                     "vendorName": "MaximEyesIO",
-#                     "accountId": "sebia",
-#                     "vendorId": "REMOVED_WELCOMEFORM_SECRET",
-#                     "vendorPassword": "REMOVED_WELCOMEFORM_SECRET",
-#                     "accountPassword": "REMOVED_WELCOMEFORM_SECRET"
-#                 },
-#                 {
-#                     "vendorName": "Chatbot",
-#                     "accountId": "sebia",
-#                     "vendorId": "REMOVED_WELCOMEFORM_SECRET",
-#                     "vendorPassword": "REMOVED_WELCOMEFORM_SECRET",
-#                     "accountPassword": "REMOVED_WELCOMEFORM_SECRET"
-#                 },
-#                 {
-#                     "vendorName": "WelcomeformAPI",
-#                     "accountId": "REMOVED_WELCOMEFORM_SECRET",
-#                     "vendorId": "REMOVED_WELCOMEFORM_SECRET",
-#                     "vendorPassword": "REMOVED_WELCOMEFORM_SECRET",
-#                     "accountPassword": ""
-#                 }
-#             ]
-#     }
-#     try :
-#         for val in practices_dictionary[f'{practice}']:
-#             if val["vendorName"] == "Chatbot":
-#                 auth_payload = val
-#     except Exception as e:
-#         print(f'Error in authentication :: {e}')
-
-#     headers = {'Content-Type': 'application/json'}
+#     auth_payload = None  # load from env / per-bot API
 #     try:
-#         auth_response = requests.post(auth_url, json=auth_payload, headers=headers)
+#         auth_response = requests.post(auth_url, json=auth_payload, headers={'Content-Type': 'application/json'})
 #         auth_response.raise_for_status()
 #         response_json = auth_response.json()
-
 #         if response_json.get('isToken'):
 #             print(response_json)
 #             return response_json.get('token')
@@ -117,14 +55,12 @@ def get_api_welcome_token(request):
     # result = next((item for item in data if item["vendorName"] == vendor_name_to_find), None)
     url = f"{base_url}/Authenticate"
 
-    print(f"Call for Payload from get_api_welcome_token part :::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::: {result}")
     payload = {
         "vendorId": result["vendorId"],          
         "vendorPassword": result["vendorPassword"], 
         "accountId": result["accountId"]        
     }
-
-    print(f"Payload from get_api_welcome_token part :::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::: {payload}")
+    # Never log vendorPassword / auth payloads.
 
     headers = {
         "Content-Type": "application/json"
