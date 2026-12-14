@@ -1,7 +1,29 @@
 import requests
 import traceback
 from datetime import datetime
+
+from django.conf import settings
+
 from .config import base_url
+
+
+class FrameAncestorsMiddleware:
+    """Emit CSP frame-ancestors so only allowlisted sites may embed the chatbot."""
+
+    def __init__(self, get_response):
+        self.get_response = get_response
+        ancestors = getattr(settings, "CHATBOT_FRAME_ANCESTORS", None) or ["'self'"]
+        self._csp = "frame-ancestors " + " ".join(ancestors)
+
+    def __call__(self, request):
+        response = self.get_response(request)
+        # Prefer CSP for framing control; do not overwrite a stricter policy if set.
+        existing = response.get("Content-Security-Policy", "")
+        if "frame-ancestors" not in existing:
+            response["Content-Security-Policy"] = (
+                f"{existing}; {self._csp}".strip("; ") if existing else self._csp
+            )
+        return response
 
 
 class RequestAuditMiddleware:

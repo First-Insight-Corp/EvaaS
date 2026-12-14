@@ -5946,7 +5946,8 @@
               success: function (data) {
                 if (data && data.token && !isTokenExpired(data.token)) {
       localStorage.setItem(tokenKey, data.token);
-      window.parent.postMessage({ action: 'access_token', token: data.token }, '*');
+      // Never send bearer JWTs to a parent, and never use target '*'.
+                window.parent.postMessage({ action: 'access_token' }, window.location.origin);
       console.log("Token stored and posted:", tokenKey);
     } else {
       console.log("Token missing or already expired.");
@@ -6046,7 +6047,7 @@
       const existingToken = localStorage.getItem(tokenKey);
       if (existingToken) {
         localStorage.removeItem(tokenKey);
-        window.parent.postMessage({ action: 'access_token_delete' }, '*');
+        window.parent.postMessage({ action: 'access_token_delete' }, window.location.origin);
         console.log(`Token removed from localStorage: ${tokenKey}`);
       } else {
         console.log(`No token found in localStorage for key: ${tokenKey}`);
@@ -6079,7 +6080,8 @@
           let success = false;
           if (data && data.token && !isTokenExpired(data.token)) {
             localStorage.setItem(tokenKey, data.token);
-            window.parent.postMessage({ action: 'access_token', token: data.token }, '*');
+            // Never send bearer JWTs to a parent, and never use target '*'.
+                window.parent.postMessage({ action: 'access_token' }, window.location.origin);
             console.log("Token stored and posted:", tokenKey);
             success = true;
           } else {
@@ -7341,7 +7343,8 @@ Yes, but there is not guarantee if you get appointment or not.
       //   success: function (data) {
       //     if (data && data.token) {
       //       localStorage.setItem(tokenKey, data.token);
-      //       window.parent.postMessage({ action: 'access_token', token: data.token }, '*');
+      //       // Never send bearer JWTs to a parent, and never use target '*'.
+                window.parent.postMessage({ action: 'access_token' }, window.location.origin);
       //       console.log("Token stored and posted:", tokenKey);
       //     } else {
       //       console.log("Token not found in response.");
@@ -15499,7 +15502,8 @@ Yes, but there is not guarantee if you get appointment or not.
             success: function (data) {
               if (data && data.token) {
                 localStorage.setItem(tokenKey, data.token);
-                window.parent.postMessage({ action: 'access_token', token: data.token }, '*');
+                // Never send bearer JWTs to a parent, and never use target '*'.
+                window.parent.postMessage({ action: 'access_token' }, window.location.origin);
                 console.log("Token stored and posted:", tokenKey);
               } else {
                 console.log("Token not found in response.");

@@ -49,7 +49,15 @@ from django.core.exceptions import ImproperlyConfigured  # noqa: E402
 SECRET_KEY = _require_secret("DJANGO_SECRET_KEY")
 DEBUG = False
 ALLOWED_HOSTS = ['*']
-X_FRAME_OPTIONS = 'ALLOWALL'
+# Hostile pages must not frame the widget. Cross-origin clinic embeds opt in via
+# CHATBOT_FRAME_ANCESTORS (comma-separated origins); CSP is applied in middleware.
+X_FRAME_OPTIONS = "SAMEORIGIN"
+CHATBOT_FRAME_ANCESTORS = [
+    o.strip()
+    for o in os.getenv("CHATBOT_FRAME_ANCESTORS", "").split(",")
+    if o.strip()
+] or ["'self'"]
+
 
 # Installed apps
 INSTALLED_APPS = [
@@ -100,6 +108,7 @@ MIDDLEWARE = [
     'django.contrib.messages.middleware.MessageMiddleware',
     "scout_apm.django.middleware.ViewTimingMiddleware",
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
+    'chat_bot.middleware.FrameAncestorsMiddleware',
     'chat_bot.middleware.RequestAuditMiddleware',
 ]
 
