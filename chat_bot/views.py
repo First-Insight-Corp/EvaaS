@@ -200,12 +200,20 @@ def get_auth_maximEyes_credentials(session_id, path, request):
 
         practices_dictionary = redis_get(session_id, "practices_dictionary") or {}
         bot_bindings = redis_get(session_id, bindings_key) or {}
+        from chat_bot.Helper.verified_patient import is_page_bootstrap_session
+
         identity = get_verified_identity(session_id) or {}
         bound_bot = identity.get("bot_id")
 
         # After OTP, do not let the client re-point the practice label to another
         # bot's credentials (same patient numbers are not the same people).
-        if bound_bot and str(bound_bot) != str(bot_id):
+        # Skip on page-bootstrap sessions — those are shared landing-page caches,
+        # not per-visitor state, and must not be gated by anyone's OTP binding.
+        if (
+            bound_bot
+            and str(bound_bot) != str(bot_id)
+            and not is_page_bootstrap_session(session_id)
+        ):
             error_logger.error(
                 "Credential re-point blocked: verified bot=%s request bot=%s practice=%s",
                 bound_bot,
@@ -1144,7 +1152,9 @@ def home_practice_redirect(request, base, id):
     """
     path = request.path
     print("Path (without env):", path)
-    session_id = "66af8813-cd41-4235-b9be-5712f6f96d6f"
+    from chat_bot.Helper.verified_patient import page_bootstrap_session_id
+    # Per-bot landing cache only — never the shared visitor/OTP session.
+    session_id = page_bootstrap_session_id(str(id))
 
     if base in ["static", "media"] or "." in base:
             return HttpResponse("Invalid base parameter.", status=400)
@@ -1247,8 +1257,9 @@ def home_practice(request, env, base, id):
 
     # request.session['website_id'] = website_id  # Store website ID in session
 
-    # session_id = str(uuid.uuid4())
-    session_id = "66af8813-cd41-4235-b9be-5712f6f96d6f"
+    from chat_bot.Helper.verified_patient import page_bootstrap_session_id
+    # Per-bot landing cache only — never the shared visitor/OTP session.
+    session_id = page_bootstrap_session_id(str(id))
 
     chat_source_id = request.GET.get('cs')
     # Modify session key

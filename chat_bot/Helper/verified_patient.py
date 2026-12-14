@@ -8,6 +8,21 @@ from chat_bot.redis_session import redis_get, redis_set, redis_delete
 VERIFIED_IDENTITY_KEY = "verified_identity"
 OTP_CHALLENGE_KEY = "otp_challenge"
 OTP_SUCCESS = "One-Time Password (OTP) validated successfully."
+# Legacy shared id used by unauthenticated page loads — never mix with visitor OTP state.
+SHARED_BOOTSTRAP_SESSION_ID = "66af8813-cd41-4235-b9be-5712f6f96d6f"
+PAGE_BOOTSTRAP_PREFIX = "pagebootstrap:"
+
+
+def page_bootstrap_session_id(bot_id: str) -> str:
+    """Per-bot credential cache for landing pages — not a visitor session."""
+    return f"{PAGE_BOOTSTRAP_PREFIX}{bot_id}"
+
+
+def is_page_bootstrap_session(session_id: Optional[str]) -> bool:
+    if not session_id:
+        return True
+    sid = str(session_id)
+    return sid == SHARED_BOOTSTRAP_SESSION_ID or sid.startswith(PAGE_BOOTSTRAP_PREFIX)
 
 
 def _norm_phone(phone: Optional[str]) -> str:
@@ -46,6 +61,8 @@ def remember_otp_challenge(
     is_email: bool,
 ) -> None:
     """Record which recipient(s) the OTP was issued to (server-side only)."""
+    if is_page_bootstrap_session(session_id):
+        raise ValueError("Cannot issue OTP on a shared page session")
     phone_n = _norm_phone(phone) if is_sms else ""
     email_n = _norm_email(email) if is_email else ""
     if not phone_n and not email_n:
@@ -116,6 +133,8 @@ def store_otp_verified_identity(
     """
     if not bot_id or not account_id:
         raise ValueError("OTP identity requires bot_id and account_id")
+    if is_page_bootstrap_session(session_id):
+        raise ValueError("Cannot bind OTP identity on a shared page session")
     challenge = challenge if challenge is not None else get_otp_challenge(session_id)
     if not challenge:
         raise ValueError("No OTP challenge on record for this session")
