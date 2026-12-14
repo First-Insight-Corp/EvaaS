@@ -33,7 +33,11 @@ from chat_bot.Helper.verified_patient import (
     otp_attempts_blocked,
     record_otp_failure,
     clear_otp_failures,
+    otp_send_blocked,
+    record_otp_send,
     bot_id_from_path,
+    _norm_phone,
+    _norm_email,
 )
 
 def api_error_handler(func):
@@ -358,6 +362,19 @@ def send_otp_api(request, session_id) -> JsonResponse:
     
     practice = path.split('/')[-2]
     token = get_practice_token(session_id, practice, request)
+
+    # Preview challenge recipients for send-rate limits (same shape as remember_otp_challenge).
+    send_challenge = {
+        "phone": _norm_phone(phone_number) if is_sms else "",
+        "email": _norm_email(email_id) if is_email else "",
+        "is_sms": is_sms,
+        "is_email": is_email,
+    }
+    if otp_send_blocked(session_id, send_challenge):
+        return JsonResponse(
+            {"error": "Too many OTP requests. Try again later."},
+            status=429,
+        )
     
     # One code → one recipient. Dual-channel send would mark both contacts proved.
     payload = {
@@ -386,6 +403,7 @@ def send_otp_api(request, session_id) -> JsonResponse:
                 is_sms=is_sms,
                 is_email=is_email,
             )
+            record_otp_send(session_id, send_challenge)
         except ValueError as e:
             return JsonResponse({"error": str(e)}, status=400)
     
@@ -399,7 +417,15 @@ def validate_otp_api(request, session_id) -> JsonResponse:
     practice = path.split('/')[-2]
     bot_id = path.split('/')[-1]
 
-    if otp_attempts_blocked(session_id, practice, data):
+    challenge = get_otp_challenge(session_id)
+    if not challenge:
+        return JsonResponse(
+            {"error": "No OTP challenge on record. Request a new code."},
+            status=403,
+        )
+    # Lockouts key on challenge delivery recipients — not validate-body contacts
+    # or a freely minted visitor_id alone.
+    if otp_attempts_blocked(session_id, practice, challenge=challenge):
         return JsonResponse(
             {"error": "Too many invalid OTP attempts. Try again later."},
             status=429,
@@ -416,12 +442,6 @@ def validate_otp_api(request, session_id) -> JsonResponse:
     
     token = get_practice_token(session_id, practice, request)
 
-    challenge = get_otp_challenge(session_id)
-    if not challenge:
-        return JsonResponse(
-            {"error": "No OTP challenge on record. Request a new code."},
-            status=403,
-        )
     # Validate only against the single channel the code was sent to.
     payload = {
         "userOTP": data['otp'],
@@ -440,9 +460,9 @@ def validate_otp_api(request, session_id) -> JsonResponse:
     )
     show_custom_message("Function call completed : validate_otp_api")
     if otp_response_is_success(response.text):
-        clear_otp_failures(session_id, practice, data)
         account_id = vendor_info.get("accountId") or vendor_info.get("account_id") or ""
         try:
+            # Check challenge recipients before clearing lockouts.
             store_otp_verified_identity(
                 session_id,
                 practice,
@@ -452,10 +472,12 @@ def validate_otp_api(request, session_id) -> JsonResponse:
                 challenge=challenge,
             )
         except ValueError as e:
+            record_otp_failure(session_id, practice, challenge=challenge)
             return JsonResponse({"error": str(e)}, status=403)
+        clear_otp_failures(session_id, practice, challenge=challenge)
     else:
-        record_otp_failure(session_id, practice, data)
-        if otp_attempts_blocked(session_id, practice, data):
+        record_otp_failure(session_id, practice, challenge=challenge)
+        if otp_attempts_blocked(session_id, practice, challenge=challenge):
             return JsonResponse(
                 {"error": "Too many invalid OTP attempts. Try again later."},
                 status=429,
