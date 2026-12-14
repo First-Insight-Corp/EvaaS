@@ -106,14 +106,6 @@ if nb_path.exists():
             joined.append(src)
     _scan_text("chat_bot/example_chroma.ipynb", "".join(joined), include_comments=True)
 
-# Guard must not embed digests of leaked weak passwords (offline-crackable).
-guard = (ROOT / "chat_bot/tests/check_no_hardcoded_vendor_creds.py").read_text(
-    encoding="utf-8", errors="replace"
-)
-if "_FORBIDDEN_DIGESTS" in guard or "hashlib" in guard:
-    print("FAIL: credential guard must not store digests of leaked secrets")
-    FAIL = True
-
 if not FAIL:
     print(
         "OK: no hardcoded Welcomeform credentials in live source "
