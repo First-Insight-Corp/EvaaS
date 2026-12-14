@@ -1,7 +1,11 @@
 """Fails if generate_transcript lacks SSRF guards, overall download deadline, or throttle."""
 from pathlib import Path
+import sys
 
-from chat_bot.Helper.url_fetch_limits import (
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT.parents[0]))
+
+from chat_bot.Helper.url_fetch_limits import (  # noqa: E402
     MAX_DOWNLOAD_SECONDS,
     validate_public_https_url,
 )
@@ -16,16 +20,15 @@ assert validate_public_https_url("https://user:pass@example.com/a.mp3") is not N
 assert validate_public_https_url("") is not None
 
 assert MAX_DOWNLOAD_SECONDS > 0
-limits = (
-    Path(__file__).resolve().parents[1] / "Helper" / "url_fetch_limits.py"
-).read_text(encoding="utf-8", errors="replace")
+limits = (ROOT / "Helper" / "url_fetch_limits.py").read_text(
+    encoding="utf-8", errors="replace"
+)
 assert "MAX_DOWNLOAD_SECONDS" in limits
 assert "time.monotonic()" in limits
 assert "transcript_rate_limited" in limits
-# Must not rely only on a single per-read timeout float.
 assert "timeout=(FETCH_CONNECT_TIMEOUT_SECONDS, FETCH_READ_TIMEOUT_SECONDS)" in limits
 
-src = (Path(__file__).resolve().parents[1] / "transcribe" / "transcribe.py").read_text(
+src = (ROOT / "transcribe" / "transcribe.py").read_text(
     encoding="utf-8", errors="replace"
 )
 assert "IsAuthenticated" in src
