@@ -701,8 +701,6 @@ def get_preference_link_api(request, session_id) -> JsonResponse:
         preference_keys = ["CB_CONTACT_PAGE_LINK"]
 
         practice, token, practice_name = get_practice_info(request, path, session_id)
-        # token = "REMOVED_WELCOMEFORM_SECRET"
-        print(f"got token :: {token}")
 
         try:
             response = requests.post(
