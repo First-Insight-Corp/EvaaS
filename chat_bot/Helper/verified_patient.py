@@ -102,6 +102,7 @@ def remember_otp_challenge(
             "recipient_email": (email or "").strip() if is_email else "",
             "is_sms": bool(is_sms),
             "is_email": bool(is_email),
+            "fail_count": 0,
         },
     )
 
@@ -329,9 +330,12 @@ def otp_response_is_success(response_text: str) -> bool:
 
 
 # Server-side OTP brute-force / send limits (do not rely on client JS).
+# Per issued code: hard fail cap, then the challenge is retired (code unusable).
 MAX_OTP_ATTEMPTS = 5
+# Per recipient: cumulative failures that do not refill every 15 minutes.
+MAX_OTP_RECIPIENT_FAILURES = 15
+OTP_RECIPIENT_FAILURE_TTL_SECONDS = 24 * 60 * 60
 MAX_OTP_SENDS = 3
-OTP_ATTEMPT_WINDOW_SECONDS = 15 * 60
 OTP_SEND_WINDOW_SECONDS = 15 * 60
 
 
@@ -344,6 +348,10 @@ def otp_recipient_key(challenge: dict[str, Any]) -> str:
     raise ValueError("OTP challenge has no recipient")
 
 
+def _otp_recipient_failure_key(challenge: dict[str, Any]) -> str:
+    return f"otp_fail_recipient_total:{otp_recipient_key(challenge)}"
+
+
 def _otp_attempt_keys(
     session_id: str,
     practice: str,
@@ -353,17 +361,12 @@ def _otp_attempt_keys(
 ) -> tuple[str, ...]:
     # practice / validate-body contacts are attacker-controlled and must not
     # partition or reset lockouts. Keys use challenge delivery recipients only.
+    del session_id
     del practice
     del data
     if not challenge:
         raise ValueError("OTP attempt keys require the send challenge")
-    recipient = otp_recipient_key(challenge)
-    # Recipient key blocks guessing across freely minted visitor sessions.
-    # Session+recipient is secondary (same session spraying one mailbox).
-    return (
-        f"otp_fail_recipient:{recipient}",
-        f"otp_fail_session_recipient:{session_id}:{recipient}",
-    )
+    return (_otp_recipient_failure_key(challenge),)
 
 
 def _otp_send_keys(session_id: str, challenge: dict[str, Any]) -> tuple[str, ...]:
@@ -387,8 +390,20 @@ def _bump_counter(key: str, window: int) -> int:
         return 1
 
 
-def _bump_otp_failure(key: str) -> int:
-    return _bump_counter(key, OTP_ATTEMPT_WINDOW_SECONDS)
+def _challenge_fail_count(challenge: Optional[dict[str, Any]]) -> int:
+    if not challenge:
+        return 0
+    try:
+        return int(challenge.get("fail_count") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _recipient_failures_at_cap(challenge: dict[str, Any]) -> bool:
+    from django.core.cache import cache
+
+    key = _otp_recipient_failure_key(challenge)
+    return int(cache.get(key) or 0) >= MAX_OTP_RECIPIENT_FAILURES
 
 
 def otp_attempts_blocked(
@@ -398,12 +413,14 @@ def otp_attempts_blocked(
     *,
     challenge: Optional[dict[str, Any]] = None,
 ) -> bool:
-    from django.core.cache import cache
-
-    for key in _otp_attempt_keys(session_id, practice, challenge=challenge, data=data):
-        if int(cache.get(key) or 0) >= MAX_OTP_ATTEMPTS:
-            return True
-    return False
+    del session_id
+    del practice
+    del data
+    if not challenge:
+        raise ValueError("OTP attempt check requires the send challenge")
+    if _challenge_fail_count(challenge) >= MAX_OTP_ATTEMPTS:
+        return True
+    return _recipient_failures_at_cap(challenge)
 
 
 def record_otp_failure(
@@ -412,9 +429,30 @@ def record_otp_failure(
     data: Optional[dict[str, Any]] = None,
     *,
     challenge: Optional[dict[str, Any]] = None,
-) -> None:
-    for key in _otp_attempt_keys(session_id, practice, challenge=challenge, data=data):
-        _bump_otp_failure(key)
+) -> bool:
+    """Record a failed guess. Returns True when locked out (challenge retired)."""
+    del practice
+    del data
+    if not challenge:
+        raise ValueError("OTP failure recording requires the send challenge")
+    _bump_counter(
+        _otp_recipient_failure_key(challenge),
+        OTP_RECIPIENT_FAILURE_TTL_SECONDS,
+    )
+    live = get_otp_challenge(session_id)
+    if live is None:
+        # Already retired — still count against the recipient total above.
+        return _recipient_failures_at_cap(challenge)
+    live["fail_count"] = _challenge_fail_count(live) + 1
+    challenge["fail_count"] = live["fail_count"]
+    redis_set(session_id, OTP_CHALLENGE_KEY, live)
+    locked = (
+        _challenge_fail_count(live) >= MAX_OTP_ATTEMPTS
+        or _recipient_failures_at_cap(live)
+    )
+    if locked:
+        clear_otp_challenge(session_id)
+    return locked
 
 
 def clear_otp_failures(
@@ -433,6 +471,8 @@ def clear_otp_failures(
 def otp_send_blocked(session_id: str, challenge: dict[str, Any]) -> bool:
     from django.core.cache import cache
 
+    if _recipient_failures_at_cap(challenge):
+        return True
     for key in _otp_send_keys(session_id, challenge):
         if int(cache.get(key) or 0) >= MAX_OTP_SENDS:
             return True

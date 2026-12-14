@@ -25,6 +25,7 @@ from chat_bot.Helper.verified_patient import (
     store_otp_verified_identity,
     remember_otp_challenge,
     get_otp_challenge,
+    clear_otp_challenge,
     select_single_otp_channel,
     otp_response_is_success,
     deny_unbound_patient,
@@ -424,8 +425,9 @@ def validate_otp_api(request, session_id) -> JsonResponse:
             status=403,
         )
     # Lockouts key on challenge delivery recipients — not validate-body contacts
-    # or a freely minted visitor_id alone.
+    # or a freely minted visitor_id alone. Exhausted codes are retired immediately.
     if otp_attempts_blocked(session_id, practice, challenge=challenge):
+        clear_otp_challenge(session_id)
         return JsonResponse(
             {"error": "Too many invalid OTP attempts. Try again later."},
             status=429,
@@ -472,12 +474,15 @@ def validate_otp_api(request, session_id) -> JsonResponse:
                 challenge=challenge,
             )
         except ValueError as e:
-            record_otp_failure(session_id, practice, challenge=challenge)
+            if record_otp_failure(session_id, practice, challenge=challenge):
+                return JsonResponse(
+                    {"error": "Too many invalid OTP attempts. Try again later."},
+                    status=429,
+                )
             return JsonResponse({"error": str(e)}, status=403)
         clear_otp_failures(session_id, practice, challenge=challenge)
     else:
-        record_otp_failure(session_id, practice, challenge=challenge)
-        if otp_attempts_blocked(session_id, practice, challenge=challenge):
+        if record_otp_failure(session_id, practice, challenge=challenge):
             return JsonResponse(
                 {"error": "Too many invalid OTP attempts. Try again later."},
                 status=429,
