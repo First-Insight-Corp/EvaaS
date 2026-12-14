@@ -1,4 +1,12 @@
 """Fails if chat cost/DoS guards regress."""
+import sys
+from pathlib import Path
+from types import ModuleType
+from unittest.mock import MagicMock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT.parents[0]))
+
 from chat_bot.Helper.chat_limits import (
     truncate_chat_input,
     trim_history,
@@ -6,6 +14,9 @@ from chat_bot.Helper.chat_limits import (
     MAX_CHAT_INPUT_CHARS,
     MAX_HISTORY_MESSAGES,
     MAX_LLM_CONTEXT_MESSAGES,
+    chat_rate_limited,
+    anonymous_token_rate_limited,
+    client_ip_from_request,
 )
 
 assert len(truncate_chat_input("x" * (MAX_CHAT_INPUT_CHARS + 50))) == MAX_CHAT_INPUT_CHARS
@@ -17,12 +28,57 @@ assert len(trimmed) <= MAX_HISTORY_MESSAGES
 assert trimmed[0]["role"] == "system"
 assert len(llm_context(hist)) <= MAX_LLM_CONTEXT_MESSAGES
 
-from pathlib import Path
+# Minimal django.core.cache stub.
+_cache: dict = {}
+dj_cache = ModuleType("django.core.cache")
 
-views = (Path(__file__).resolve().parents[1] / "views.py").read_text(
-    encoding="utf-8", errors="replace"
-)
-chunk = views[views.find("def chatbot_view") : views.find("def chatbot_view") + 1200]
+
+class _Cache:
+    def get(self, key, default=None):
+        return _cache.get(key, default)
+
+    def set(self, key, value, timeout=None):
+        _cache[key] = int(value)
+
+
+dj_cache.cache = _Cache()  # type: ignore[attr-defined]
+sys.modules["django.core.cache"] = dj_cache
+sys.modules.setdefault("django.core", ModuleType("django.core"))
+sys.modules.setdefault("django", ModuleType("django"))
+
+# Re-import after cache stub so chat_rate_limited sees it.
+import importlib
+import chat_bot.Helper.chat_limits as cl
+
+importlib.reload(cl)
+
+_cache.clear()
+# Same IP, fresh visitor ids each turn — must still trip the IP budget.
+blocked = False
+for i in range(cl.MAX_CHAT_TURNS_PER_IP_PER_MINUTE + 1):
+    if cl.chat_rate_limited(f"visitor-{i}", client_ip="203.0.113.9"):
+        blocked = True
+        break
+assert blocked, "FAIL: chat_rate_limited must cap by client IP across reminted visitors"
+
+_cache.clear()
+req = MagicMock()
+req.META = {"HTTP_X_FORWARDED_FOR": "198.51.100.4, 10.0.0.1", "REMOTE_ADDR": "10.0.0.1"}
+assert cl.client_ip_from_request(req) == "198.51.100.4"
+blocked = False
+for _ in range(cl.MAX_ANON_TOKENS_PER_IP_PER_MINUTE + 1):
+    if cl.anonymous_token_rate_limited(request=req):
+        blocked = True
+        break
+assert blocked, "FAIL: anonymous token minting must be IP-throttled"
+
+views = (ROOT / "views.py").read_text(encoding="utf-8", errors="replace")
+chunk = views[views.find("def chatbot_view") : views.find("def chatbot_view") + 1400]
 assert "chat_rate_limited" in chunk
 assert "truncate_chat_input" in chunk
-print("OK: chatbot input/history/rate limits in place")
+assert "request=request" in chunk
+
+anon = views[views.find("class AnonymousTokenView") : views.find("class AnonymousTokenView") + 1200]
+assert "anonymous_token_rate_limited" in anon
+assert "429" in anon
+print("OK: chatbot + anonymous-token IP rate limits in place")

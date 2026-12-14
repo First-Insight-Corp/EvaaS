@@ -2787,6 +2787,16 @@ class AnonymousTokenView(APIView):
     permission_classes = [AllowAny]
 
     def get(self, request):
+        from chat_bot.Helper.chat_limits import anonymous_token_rate_limited
+
+        # Unauthenticated minting must be IP-throttled — otherwise chat_rate_limited
+        # keyed only on visitor_id is bypassed by reminting forever.
+        if anonymous_token_rate_limited(request=request):
+            return Response(
+                {"error": "Too many token requests. Please wait a moment."},
+                status=429,
+            )
+
         try:
             # Only execute this inside request, never on import
             guest_user, created = User.objects.get_or_create(username='guest_user')
@@ -2827,8 +2837,8 @@ def chatbot_view(request):
         if not session_id:
             session_id = "66af8813-cd41-4235-b9be-5712f6f96d6f"
 
-        # Guest tokens are free — throttle LLM turns before any OpenAI/MaximEyes work.
-        if not save_only and chat_rate_limited(session_id):
+        # Guest tokens are free — throttle by visitor and client IP (visitor_id is remintable).
+        if not save_only and chat_rate_limited(session_id, request=request):
             return JsonResponse(
                 {"error": "Too many chat requests. Please wait a moment."},
                 status=429,

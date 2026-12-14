@@ -1,14 +1,18 @@
 """Bounds for guest chat volume and LLM context size."""
 from __future__ import annotations
 
-from typing import Any, List
+from typing import Any, List, Optional
 
 # Keep these tight: guest tokens are free and every turn replays history to gpt-4o.
 MAX_CHAT_INPUT_CHARS = 2000
 MAX_HISTORY_MESSAGES = 40  # including system rows
 MAX_LLM_CONTEXT_MESSAGES = 24
 MAX_CHAT_TURNS_PER_MINUTE = 8
+# visitor_id is reminted by AnonymousTokenView — also cap by client IP.
+MAX_CHAT_TURNS_PER_IP_PER_MINUTE = 20
 CHAT_RATE_WINDOW_SECONDS = 60
+MAX_ANON_TOKENS_PER_IP_PER_MINUTE = 10
+ANON_TOKEN_RATE_WINDOW_SECONDS = 60
 
 
 def truncate_chat_input(text: str) -> str:
@@ -39,12 +43,55 @@ def llm_context(history: List[Any]) -> List[Any]:
     return trim_history(history, MAX_LLM_CONTEXT_MESSAGES)
 
 
-def chat_rate_limited(session_id: str) -> bool:
+def client_ip_from_request(request) -> str:
+    """Best-effort client IP for rate limits (X-Forwarded-For when present)."""
+    forwarded = (getattr(request, "META", {}) or {}).get("HTTP_X_FORWARDED_FOR") or ""
+    if forwarded:
+        return forwarded.split(",")[0].strip() or "unknown"
+    return ((getattr(request, "META", {}) or {}).get("REMOTE_ADDR") or "unknown").strip()
+
+
+def _rate_limited(key: str, limit: int, window: int) -> bool:
+    """True if this key has already used `limit` slots in the window (then bump)."""
     from django.core.cache import cache
 
-    key = f"chat_rate:{session_id}"
     used = int(cache.get(key) or 0)
-    if used >= MAX_CHAT_TURNS_PER_MINUTE:
+    if used >= limit:
         return True
-    cache.set(key, used + 1, timeout=CHAT_RATE_WINDOW_SECONDS)
+    cache.set(key, used + 1, timeout=window)
     return False
+
+
+def chat_rate_limited(
+    session_id: str, client_ip: Optional[str] = None, request=None
+) -> bool:
+    """
+    Throttle LLM turns. visitor_id alone is insufficient — AnonymousTokenView
+    mints a fresh one per call — so also enforce a per-IP budget.
+    """
+    if request is not None and not client_ip:
+        client_ip = client_ip_from_request(request)
+    if session_id and _rate_limited(
+        f"chat_rate:{session_id}",
+        MAX_CHAT_TURNS_PER_MINUTE,
+        CHAT_RATE_WINDOW_SECONDS,
+    ):
+        return True
+    ip = (client_ip or "").strip() or "unknown"
+    return _rate_limited(
+        f"chat_rate_ip:{ip}",
+        MAX_CHAT_TURNS_PER_IP_PER_MINUTE,
+        CHAT_RATE_WINDOW_SECONDS,
+    )
+
+
+def anonymous_token_rate_limited(client_ip: Optional[str] = None, request=None) -> bool:
+    """Throttle unauthenticated token minting so visitors cannot be reminted at will."""
+    if request is not None and not client_ip:
+        client_ip = client_ip_from_request(request)
+    ip = (client_ip or "").strip() or "unknown"
+    return _rate_limited(
+        f"anon_token_ip:{ip}",
+        MAX_ANON_TOKENS_PER_IP_PER_MINUTE,
+        ANON_TOKEN_RATE_WINDOW_SECONDS,
+    )
