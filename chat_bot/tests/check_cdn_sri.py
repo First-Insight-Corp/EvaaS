@@ -4,15 +4,16 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 FAIL = False
 
-dev = (ROOT / "templates/dev.html").read_text(encoding="utf-8", errors="replace")
-if "cdn.jsdelivr.net/npm/axios/dist/axios.min.js" in dev:
-    print("FAIL: axios is still unpinned in templates/dev.html")
-    FAIL = True
-if "axios@1.7.9" not in dev or "integrity=" not in dev.split("axios@1.7.9", 1)[1][:200]:
-    print("FAIL: axios@1.7.9 missing integrity in templates/dev.html")
-    FAIL = True
-else:
-    print("OK: axios pinned with integrity in templates/dev.html")
+for rel in ("templates/dev.html", "templates/dev_7_oct.html"):
+    text = (ROOT / rel).read_text(encoding="utf-8", errors="replace")
+    if "cdn.jsdelivr.net/npm/axios/dist/axios.min.js" in text:
+        print(f"FAIL: axios is still unpinned in {rel}")
+        FAIL = True
+    elif "axios@1.7.9" not in text or "integrity=" not in text.split("axios@1.7.9", 1)[1][:200]:
+        print(f"FAIL: axios@1.7.9 missing integrity in {rel}")
+        FAIL = True
+    else:
+        print(f"OK: axios pinned with integrity in {rel}")
 
 index = (ROOT / "templates/index.html").read_text(encoding="utf-8", errors="replace")
 for needle in (
