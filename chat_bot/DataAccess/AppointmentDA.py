@@ -23,6 +23,8 @@ from chat_bot.config import base_url
 from chat_bot.redis_session import redis_get, redis_set, redis_delete
 from chat_bot.Helper.verified_patient import (
     store_otp_verified_identity,
+    remember_otp_challenge,
+    get_otp_challenge,
     otp_response_is_success,
     deny_unbound_patient,
     deny_unbound_customer,
@@ -349,13 +351,16 @@ def send_otp_api(request, session_id) -> JsonResponse:
     practice = path.split('/')[-2]
     token = get_practice_token(session_id, practice, request)
     
+    is_sms = bool(phone_number and phone_number.lower() != 'na')
+    email_id = data.get('email_id') or ''
+    is_email = bool(email_id and email_id.lower() != 'na')
     payload = {
         "userOTP": "",
         "sessionId": session_id,
         "botId": bot_id,
-        "isSms": bool(phone_number and phone_number.lower() != 'na'),
-        "isEmail": bool(data['email_id'] and data['email_id'].lower() != 'na'),
-        "recipientAddress": data['email_id'],
+        "isSms": is_sms,
+        "isEmail": is_email,
+        "recipientAddress": email_id,
         "recipientPhone": phone_number
     }
     
@@ -365,6 +370,19 @@ def send_otp_api(request, session_id) -> JsonResponse:
         headers=get_headers(token),
         params={"PracticeName": vendor_info['accountId']}
     )
+    # Record which recipient(s) this OTP was issued to — validate must not
+    # treat other contact fields in the request as proved.
+    if response.status_code == 200:
+        try:
+            remember_otp_challenge(
+                session_id,
+                phone=phone_number,
+                email=email_id,
+                is_sms=is_sms,
+                is_email=is_email,
+            )
+        except ValueError as e:
+            return JsonResponse({"error": str(e)}, status=400)
     
     # show_custom_message(f"Function call completed : send_otp_api || Response : {response.json()}")
     return JsonResponse({"response": response.json()})
@@ -410,15 +428,25 @@ def validate_otp_api(request, session_id) -> JsonResponse:
     )
     show_custom_message("Function call completed : validate_otp_api")
     if otp_response_is_success(response.text):
+        challenge = get_otp_challenge(session_id)
+        if not challenge:
+            return JsonResponse(
+                {"error": "No OTP challenge on record. Request a new code."},
+                status=403,
+            )
         clear_otp_failures(session_id, practice, data)
         account_id = vendor_info.get("accountId") or vendor_info.get("account_id") or ""
-        store_otp_verified_identity(
-            session_id,
-            practice,
-            data,
-            bot_id=bot_id,
-            account_id=str(account_id),
-        )
+        try:
+            store_otp_verified_identity(
+                session_id,
+                practice,
+                data,
+                bot_id=bot_id,
+                account_id=str(account_id),
+                challenge=challenge,
+            )
+        except ValueError as e:
+            return JsonResponse({"error": str(e)}, status=403)
     else:
         record_otp_failure(session_id, practice, data)
         if otp_attempts_blocked(session_id, practice, data):

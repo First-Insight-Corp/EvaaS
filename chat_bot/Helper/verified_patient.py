@@ -3,9 +3,10 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from chat_bot.redis_session import redis_get, redis_set
+from chat_bot.redis_session import redis_get, redis_set, redis_delete
 
 VERIFIED_IDENTITY_KEY = "verified_identity"
+OTP_CHALLENGE_KEY = "otp_challenge"
 OTP_SUCCESS = "One-Time Password (OTP) validated successfully."
 
 
@@ -36,6 +37,69 @@ def get_verified_identity(session_id: str) -> Optional[dict[str, Any]]:
     return identity if isinstance(identity, dict) else None
 
 
+def remember_otp_challenge(
+    session_id: str,
+    *,
+    phone: Optional[str],
+    email: Optional[str],
+    is_sms: bool,
+    is_email: bool,
+) -> None:
+    """Record which recipient(s) the OTP was issued to (server-side only)."""
+    phone_n = _norm_phone(phone) if is_sms else ""
+    email_n = _norm_email(email) if is_email else ""
+    if not phone_n and not email_n:
+        raise ValueError("OTP challenge requires a phone or email recipient")
+    redis_set(
+        session_id,
+        OTP_CHALLENGE_KEY,
+        {
+            "phone": phone_n,
+            "email": email_n,
+            "is_sms": bool(phone_n),
+            "is_email": bool(email_n),
+        },
+    )
+
+
+def get_otp_challenge(session_id: str) -> Optional[dict[str, Any]]:
+    challenge = redis_get(session_id, OTP_CHALLENGE_KEY)
+    return challenge if isinstance(challenge, dict) else None
+
+
+def clear_otp_challenge(session_id: str) -> None:
+    redis_delete(session_id, OTP_CHALLENGE_KEY)
+
+
+def contacts_proved_by_otp(
+    data: dict[str, Any], challenge: dict[str, Any]
+) -> tuple[str, str]:
+    """
+    Return (phone, email) proved by this OTP only.
+
+    A successful code check proves possession of the challenge recipient(s),
+    not every contact field the client re-submits on validate.
+    """
+    req_phone = _norm_phone(data.get("phone_number"))
+    req_email = _request_email(data)
+    phone = ""
+    email = ""
+    if challenge.get("is_sms") and challenge.get("phone"):
+        if req_phone == challenge["phone"]:
+            phone = challenge["phone"]
+        else:
+            raise ValueError("OTP phone does not match the challenge recipient")
+    if challenge.get("is_email") and challenge.get("email"):
+        if req_email == challenge["email"]:
+            email = challenge["email"]
+        else:
+            raise ValueError("OTP email does not match the challenge recipient")
+    # Extra contacts on the validate body that were never challenged are ignored.
+    if not phone and not email:
+        raise ValueError("OTP did not prove any contact channel")
+    return phone, email
+
+
 def store_otp_verified_identity(
     session_id: str,
     practice: str,
@@ -43,13 +107,19 @@ def store_otp_verified_identity(
     *,
     bot_id: str,
     account_id: str,
+    challenge: Optional[dict[str, Any]] = None,
 ) -> None:
     """Call only after OTP validation succeeds. Does not yet bind patient_id.
 
     Scoped to bot_id/account_id used for OTP — not the client path label alone.
+    Contact fields are limited to recipients recorded at send time.
     """
     if not bot_id or not account_id:
         raise ValueError("OTP identity requires bot_id and account_id")
+    challenge = challenge if challenge is not None else get_otp_challenge(session_id)
+    if not challenge:
+        raise ValueError("No OTP challenge on record for this session")
+    phone, email = contacts_proved_by_otp(data, challenge)
     redis_set(
         session_id,
         VERIFIED_IDENTITY_KEY,
@@ -57,8 +127,8 @@ def store_otp_verified_identity(
             "practice": practice,
             "bot_id": str(bot_id),
             "account_id": str(account_id),
-            "phone": _norm_phone(data.get("phone_number")),
-            "email": _norm_email(data.get("email_id") or data.get("email")),
+            "phone": phone,
+            "email": email,
             "first_name": _norm_name(data.get("first_name")),
             "last_name": _norm_name(data.get("last_name")),
             "dob": str(data.get("dob") or "").strip(),
@@ -66,6 +136,7 @@ def store_otp_verified_identity(
             "customer_id": None,
         },
     )
+    clear_otp_challenge(session_id)
 
 
 def _request_email(data: dict[str, Any]) -> str:

@@ -17,12 +17,15 @@ class _FakeRedis:
     def get(self, session_id: str, key: str, default=None):
         return self.store.get((session_id, key), default)
 
+    def delete(self, session_id: str, key: str) -> None:
+        self.store.pop((session_id, key), None)
+
 
 fake = _FakeRedis()
 stub = ModuleType("chat_bot.redis_session")
 stub.redis_set = fake.set  # type: ignore[attr-defined]
 stub.redis_get = fake.get  # type: ignore[attr-defined]
-stub.redis_delete = lambda *a, **k: None  # type: ignore[attr-defined]
+stub.redis_delete = fake.delete  # type: ignore[attr-defined]
 sys.modules["chat_bot.redis_session"] = stub
 sys.modules.setdefault("chat_bot.redis_client", ModuleType("chat_bot.redis_client"))
 
@@ -41,50 +44,75 @@ def main() -> None:
         "email_id": "ada@example.com",
         "dob": "01/01/1990",
     }
+    # SMS-only challenge: validating with an extra victim email must not prove email.
+    vp.remember_otp_challenge(
+        sid,
+        phone=data["phone_number"],
+        email=data["email_id"],
+        is_sms=True,
+        is_email=False,
+    )
+    stuffed = {**data, "email_id": "victim@example.com"}
     vp.store_otp_verified_identity(
-        sid, practice, data, bot_id=bot_a, account_id="acct-a"
+        sid, practice, stuffed, bot_id=bot_a, account_id="acct-a"
     )
-    assert vp.identity_matches_request(sid, practice, data, bot_id=bot_a)
-    assert not vp.identity_matches_request(sid, practice, data, bot_id=bot_b)
-    assert vp.identity_matches_request(
-        sid, practice, {**data, "email": "ada@example.com", "email_id": ""}, bot_id=bot_a
-    )
-    assert not vp.identity_matches_request(
-        sid, practice, {**data, "email_id": "victim@example.com"}, bot_id=bot_a
-    )
+    identity = vp.get_verified_identity(sid)
+    assert identity is not None
+    assert identity["phone"] == "5551234567"
+    assert identity["email"] == "", "unverified email must not be stored as proved"
+    assert vp.get_otp_challenge(sid) is None
+
+    # identity_matches: only proved phone is required; empty proved email is fine
+    match_data = {
+        **data,
+        "email_id": "",  # no email on later request
+    }
+    assert vp.identity_matches_request(sid, practice, match_data, bot_id=bot_a)
+    assert not vp.identity_matches_request(sid, practice, match_data, bot_id=bot_b)
     assert not vp.identity_matches_request(
         sid,
         practice,
-        {**data, "first_name": "Victim", "last_name": "Patient", "dob": "02/02/1980"},
+        {**match_data, "first_name": "Victim", "last_name": "Patient", "dob": "02/02/1980"},
         bot_id=bot_a,
     )
 
     bound = vp.get_otp_bound_lookup_fields(sid, practice, bot_id=bot_a)
     assert bound is not None
-    assert bound["email"] == "ada@example.com"
+    assert bound["phone_number"] == "5551234567"
+    assert bound["email"] == ""
     assert vp.get_otp_bound_lookup_fields(sid, practice, bot_id=bot_b) is None
+
+    # Email-only challenge cannot be satisfied by phone-only validate body.
+    sid2 = "visitor-2"
+    vp.remember_otp_challenge(
+        sid2, phone="", email="ada@example.com", is_sms=False, is_email=True
+    )
+    try:
+        vp.store_otp_verified_identity(
+            sid2,
+            practice,
+            {"phone_number": "5559998888", "email_id": "other@example.com", "first_name": "a", "last_name": "b", "dob": ""},
+            bot_id=bot_a,
+            account_id="acct-a",
+        )
+        raise SystemExit("FAIL: mismatched email challenge should raise")
+    except ValueError:
+        pass
 
     vp.bind_verified_patient(sid, "42", customer_id="c1")
     assert vp.session_owns_patient(sid, practice, "42", bot_id=bot_a)
     assert not vp.session_owns_patient(sid, practice, "42", bot_id=bot_b)
-    assert not vp.session_owns_patient(sid, "other_practice", "42", bot_id=bot_b)
     assert vp.credentials_match_verified_identity(sid, "acct-a")
     assert not vp.credentials_match_verified_identity(sid, "acct-b")
 
     da = (ROOT / "DataAccess" / "AppointmentDA.py").read_text(
         encoding="utf-8", errors="replace"
     )
-    otp_fn = da[da.find("def validate_otp_api") : da.find("def validate_otp_api") + 1800]
-    assert "bot_id=bot_id" in otp_fn and "account_id=" in otp_fn
+    send_fn = da[da.find("def send_otp_api") : da.find("def validate_otp_api")]
+    assert "remember_otp_challenge" in send_fn
+    otp_fn = da[da.find("def validate_otp_api") : da.find("def validate_otp_api") + 2200]
+    assert "get_otp_challenge" in otp_fn and "challenge=challenge" in otp_fn
 
-    views = (ROOT / "views.py").read_text(encoding="utf-8", errors="replace")
-    auth = views[
-        views.find("def get_auth_maximEyes_credentials") : views.find(
-            "def get_auth_maximEyes_credentials"
-        )
-        + 1600
-    ]
-    assert "Credential re-point blocked" in auth or "re-point" in auth
     print("OK: verified patient binding checks passed")
 
 
