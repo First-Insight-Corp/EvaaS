@@ -105,13 +105,33 @@ def main() -> None:
     assert vp.credentials_match_verified_identity(sid, "acct-a")
     assert not vp.credentials_match_verified_identity(sid, "acct-b")
 
+    # Dual-channel send must be rejected — one code cannot prove two recipients.
+    try:
+        vp.select_single_otp_channel("+15551234567", "ada@example.com")
+        raise SystemExit("FAIL: dual-channel OTP selection should raise")
+    except ValueError:
+        pass
+    try:
+        vp.remember_otp_challenge(
+            "visitor-3",
+            phone="+15551234567",
+            email="ada@example.com",
+            is_sms=True,
+            is_email=True,
+        )
+        raise SystemExit("FAIL: dual-channel challenge should raise")
+    except ValueError:
+        pass
+
     da = (ROOT / "DataAccess" / "AppointmentDA.py").read_text(
         encoding="utf-8", errors="replace"
     )
     send_fn = da[da.find("def send_otp_api") : da.find("def validate_otp_api")]
+    assert "select_single_otp_channel" in send_fn
     assert "remember_otp_challenge" in send_fn
-    otp_fn = da[da.find("def validate_otp_api") : da.find("def validate_otp_api") + 2200]
+    otp_fn = da[da.find("def validate_otp_api") : da.find("def validate_otp_api") + 2400]
     assert "get_otp_challenge" in otp_fn and "challenge=challenge" in otp_fn
+    assert 'bool(challenge.get("is_sms"))' in otp_fn
 
     print("OK: verified patient binding checks passed")
 

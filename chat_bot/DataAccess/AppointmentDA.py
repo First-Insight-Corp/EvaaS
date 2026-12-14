@@ -25,6 +25,7 @@ from chat_bot.Helper.verified_patient import (
     store_otp_verified_identity,
     remember_otp_challenge,
     get_otp_challenge,
+    select_single_otp_channel,
     otp_response_is_success,
     deny_unbound_patient,
     deny_unbound_customer,
@@ -344,24 +345,29 @@ def send_otp_api(request, session_id) -> JsonResponse:
     if not vendor_info:
         return JsonResponse({"error": "Vendor not found."}, status=400)
     
-    phone_number = data['phone_number']
-    if not phone_number.startswith("+1"):
+    phone_number = data.get('phone_number') or ''
+    email_id = data.get('email_id') or ''
+    try:
+        is_sms, is_email, phone_number, email_id = select_single_otp_channel(
+            phone_number, email_id
+        )
+    except ValueError as e:
+        return JsonResponse({"error": str(e)}, status=400)
+    if is_sms and not phone_number.startswith("+1"):
         phone_number = "+1" + phone_number.replace("-", "").replace(" ", "")
     
     practice = path.split('/')[-2]
     token = get_practice_token(session_id, practice, request)
     
-    is_sms = bool(phone_number and phone_number.lower() != 'na')
-    email_id = data.get('email_id') or ''
-    is_email = bool(email_id and email_id.lower() != 'na')
+    # One code → one recipient. Dual-channel send would mark both contacts proved.
     payload = {
         "userOTP": "",
         "sessionId": session_id,
         "botId": bot_id,
         "isSms": is_sms,
         "isEmail": is_email,
-        "recipientAddress": email_id,
-        "recipientPhone": phone_number
+        "recipientAddress": email_id if is_email else "",
+        "recipientPhone": phone_number if is_sms else "",
     }
     
     response = requests.post(
@@ -370,14 +376,13 @@ def send_otp_api(request, session_id) -> JsonResponse:
         headers=get_headers(token),
         params={"PracticeName": vendor_info['accountId']}
     )
-    # Record which recipient(s) this OTP was issued to — validate must not
-    # treat other contact fields in the request as proved.
+    # Record the single recipient this OTP was issued to.
     if response.status_code == 200:
         try:
             remember_otp_challenge(
                 session_id,
-                phone=phone_number,
-                email=email_id,
+                phone=phone_number if is_sms else "",
+                email=email_id if is_email else "",
                 is_sms=is_sms,
                 is_email=is_email,
             )
@@ -410,15 +415,22 @@ def validate_otp_api(request, session_id) -> JsonResponse:
         return JsonResponse({"error": "Vendor not found."}, status=400)
     
     token = get_practice_token(session_id, practice, request)
-    
+
+    challenge = get_otp_challenge(session_id)
+    if not challenge:
+        return JsonResponse(
+            {"error": "No OTP challenge on record. Request a new code."},
+            status=403,
+        )
+    # Validate only against the single channel the code was sent to.
     payload = {
         "userOTP": data['otp'],
         "sessionId": session_id,
         "botId": bot_id,
-        "isSms": bool(data['phone_number'] and data['phone_number'].lower() != 'na'),
-        "isEmail": bool(data['email_id'] and data['email_id'].lower() != 'na'),
-        "recipientAddress": data['email_id'],
-        "recipientPhone": data['phone_number']
+        "isSms": bool(challenge.get("is_sms")),
+        "isEmail": bool(challenge.get("is_email")),
+        "recipientAddress": challenge.get("recipient_email") or challenge.get("email") or "",
+        "recipientPhone": challenge.get("recipient_phone") or challenge.get("phone") or "",
     }
     response = requests.post(
         f"{base_url}CB_ValidateOTP",
@@ -428,12 +440,6 @@ def validate_otp_api(request, session_id) -> JsonResponse:
     )
     show_custom_message("Function call completed : validate_otp_api")
     if otp_response_is_success(response.text):
-        challenge = get_otp_challenge(session_id)
-        if not challenge:
-            return JsonResponse(
-                {"error": "No OTP challenge on record. Request a new code."},
-                status=403,
-            )
         clear_otp_failures(session_id, practice, data)
         account_id = vendor_info.get("accountId") or vendor_info.get("account_id") or ""
         try:

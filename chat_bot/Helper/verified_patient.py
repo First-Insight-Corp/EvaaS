@@ -52,6 +52,26 @@ def get_verified_identity(session_id: str) -> Optional[dict[str, Any]]:
     return identity if isinstance(identity, dict) else None
 
 
+def select_single_otp_channel(
+    phone: Optional[str], email: Optional[str]
+) -> tuple[bool, bool, str, str]:
+    """
+    Exactly one OTP recipient. A single code cannot prove possession of two channels.
+    Returns (is_sms, is_email, normalized_phone_or_raw, normalized_email_or_raw).
+    """
+    phone_raw = (phone or "").strip()
+    email_raw = (email or "").strip()
+    phone_ok = bool(phone_raw and phone_raw.lower() != "na" and _norm_phone(phone_raw))
+    email_ok = bool(email_raw and email_raw.lower() != "na" and _norm_email(email_raw))
+    if phone_ok and email_ok:
+        raise ValueError("Send OTP to exactly one of phone or email")
+    if not phone_ok and not email_ok:
+        raise ValueError("Phone or email required for OTP")
+    if phone_ok:
+        return True, False, phone_raw, ""
+    return False, True, "", email_raw
+
+
 def remember_otp_challenge(
     session_id: str,
     *,
@@ -60,21 +80,28 @@ def remember_otp_challenge(
     is_sms: bool,
     is_email: bool,
 ) -> None:
-    """Record which recipient(s) the OTP was issued to (server-side only)."""
+    """Record which single recipient the OTP was issued to (server-side only)."""
     if is_page_bootstrap_session(session_id):
         raise ValueError("Cannot issue OTP on a shared page session")
+    if bool(is_sms) == bool(is_email):
+        raise ValueError("OTP challenge must target exactly one channel")
     phone_n = _norm_phone(phone) if is_sms else ""
     email_n = _norm_email(email) if is_email else ""
-    if not phone_n and not email_n:
-        raise ValueError("OTP challenge requires a phone or email recipient")
+    if is_sms and not phone_n:
+        raise ValueError("OTP challenge requires a phone recipient")
+    if is_email and not email_n:
+        raise ValueError("OTP challenge requires an email recipient")
     redis_set(
         session_id,
         OTP_CHALLENGE_KEY,
         {
+            # Normalized forms for identity binding; raw for backend validate.
             "phone": phone_n,
             "email": email_n,
-            "is_sms": bool(phone_n),
-            "is_email": bool(email_n),
+            "recipient_phone": (phone or "").strip() if is_sms else "",
+            "recipient_email": (email or "").strip() if is_email else "",
+            "is_sms": bool(is_sms),
+            "is_email": bool(is_email),
         },
     )
 
@@ -94,27 +121,22 @@ def contacts_proved_by_otp(
     """
     Return (phone, email) proved by this OTP only.
 
-    A successful code check proves possession of the challenge recipient(s),
-    not every contact field the client re-submits on validate.
+    Knowing the code proves control of the single challenge recipient — never both
+    phone and email from one validation.
     """
+    if bool(challenge.get("is_sms")) == bool(challenge.get("is_email")):
+        raise ValueError("OTP challenge must target exactly one channel")
     req_phone = _norm_phone(data.get("phone_number"))
     req_email = _request_email(data)
-    phone = ""
-    email = ""
     if challenge.get("is_sms") and challenge.get("phone"):
-        if req_phone == challenge["phone"]:
-            phone = challenge["phone"]
-        else:
+        if req_phone != challenge["phone"]:
             raise ValueError("OTP phone does not match the challenge recipient")
+        return challenge["phone"], ""
     if challenge.get("is_email") and challenge.get("email"):
-        if req_email == challenge["email"]:
-            email = challenge["email"]
-        else:
+        if req_email != challenge["email"]:
             raise ValueError("OTP email does not match the challenge recipient")
-    # Extra contacts on the validate body that were never challenged are ignored.
-    if not phone and not email:
-        raise ValueError("OTP did not prove any contact channel")
-    return phone, email
+        return "", challenge["email"]
+    raise ValueError("OTP did not prove any contact channel")
 
 
 def store_otp_verified_identity(
