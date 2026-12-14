@@ -1668,36 +1668,13 @@ def homeSessionApi(request):
     print(" Path here :: QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ", path)
 
 
-    visitor_id = get_visitor_id_from_request(request)
+    from chat_bot.Helper.verified_patient import is_page_bootstrap_session
+
+    # Session must be the authenticated JWT visitor — never a shared bot Redis slot.
+    visitor_id = get_visitor_id_from_request(request, default_id="")
     print("Visitor ID from token:", visitor_id)
-
-    # try:
-    #     auth_header = request.headers.get("Authorization")
-        
-    #     # Step 2: Extract token
-    #     if not auth_header or not auth_header.startswith("Bearer "):
-    #         return Response({"error": "Authorization token missing"}, status=401)
-
-    #     token_str = auth_header.split(" ")[1]
-    # except Exception as e:
-    #     print(f"Error accessing token first {e}")
-    #     log_session(f"Error accessing token first {e}")
-    # visitor_id = None
-    # try:
-    #     # Step 3: Decode the JWT using AccessToken
-    #     token = AccessToken(token_str)
-    #     visitor_id = token.get("visitor_id")
-
-    #     # ✅ You can now use visitor_id
-    #     log_session(f"Session ID in homeSession API got from JWT : {visitor_id}")
-    # except Exception as e:
-    #     print(f"Error accessing token {e}")
-    #     log_session(f"Error accessing token {e}")
-
-    # if not visitor_id:
-    #     visitor_id = "66af8813-cd41-4235-b9be-5712f6f96d6f"
-    #     log_session(f"Session ID in homeSession API --- Did notgot from JWT : {visitor_id}")
-
+    if not visitor_id or is_page_bootstrap_session(visitor_id):
+        return JsonResponse({"error": "Authentication required."}, status=401)
 
     ip1 = request.META.get('REMOTE_ADDR')
     print("visitor IP address is :::::::::: ", ip1)
@@ -1708,19 +1685,13 @@ def homeSessionApi(request):
     log_session(f"ComputerName : {computerName}")
     log_session(f"IP of Machine : {ip1} and {computerName}")
 
-    # website_id = request.path.split('/')[2]
-
 #================================================================================================build 1.3
     website_id = path.split('/')[-1]
     print("Website ID here : QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ 2", website_id)
 
 #================================================================================================build 1.3
-    session_id_key = f"session_id_{website_id}"
+    session_id = visitor_id
     chat_history_key = f"history_{website_id}"
-
-    redis_set(session_id_key, 'value', visitor_id)
-    session_id = redis_get(session_id_key, 'value')
-
 
     chat_source_id = request.GET.get('cs')
     # Modify session key
