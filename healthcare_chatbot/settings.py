@@ -24,7 +24,29 @@ sys.path.append(os.path.join(BASE_DIR, 'chat_bot'))
 # Build paths inside the project
 BASE_DIR = Path(__file__).resolve().parent.parent
 
-SECRET_KEY = os.getenv("DJANGO_SECRET_KEY", "django-insecure-dev-only")
+
+def _require_secret(name: str, *, min_length: int = 32) -> str:
+    """Fail closed: never fall back to empty or well-known insecure defaults."""
+    value = (os.getenv(name) or "").strip()
+    if not value:
+        raise ImproperlyConfigured(
+            f"{name} must be set in the environment (non-empty)."
+        )
+    if value.startswith("django-insecure-") or value in {"changeme", "secret", "password"}:
+        raise ImproperlyConfigured(
+            f"{name} must not use a known insecure placeholder value."
+        )
+    if len(value) < min_length:
+        raise ImproperlyConfigured(
+            f"{name} must be at least {min_length} characters."
+        )
+    return value
+
+
+# Imported after Path/os; ImproperlyConfigured is Django's startup failure type.
+from django.core.exceptions import ImproperlyConfigured  # noqa: E402
+
+SECRET_KEY = _require_secret("DJANGO_SECRET_KEY")
 DEBUG = False
 ALLOWED_HOSTS = ['*']
 X_FRAME_OPTIONS = 'ALLOWALL'
@@ -205,7 +227,8 @@ REST_FRAMEWORK = {
     ),
 }
 
-JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY", "")
+# Empty JWT signing keys let some PyJWT builds accept forged guest tokens.
+JWT_SECRET_KEY = _require_secret("JWT_SECRET_KEY")
 
 
 # SIMPLE_JWT = {
