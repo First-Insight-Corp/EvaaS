@@ -3,14 +3,22 @@ from __future__ import annotations
 
 import ipaddress
 import socket
+import time
 from typing import Optional
 from urllib.parse import urlparse
 
 import requests
 
 MAX_DOWNLOAD_BYTES = 15 * 1024 * 1024  # 15 MiB
-FETCH_TIMEOUT_SECONDS = 10
+# Per-socket read/connect; overall wall clock is capped separately (slowloris).
+FETCH_CONNECT_TIMEOUT_SECONDS = 5
+FETCH_READ_TIMEOUT_SECONDS = 5
+MAX_DOWNLOAD_SECONDS = 20
 ALLOWED_SCHEMES = frozenset({"https"})
+
+# Guest JWTs are free — bound paid Groq + worker time per visitor.
+MAX_TRANSCRIPT_PER_MINUTE = 3
+TRANSCRIPT_RATE_WINDOW_SECONDS = 60
 
 
 def _is_blocked_ip(ip: ipaddress._BaseAddress) -> bool:
@@ -65,14 +73,15 @@ def validate_public_https_url(url: str) -> Optional[str]:
 
 
 def download_limited(url: str) -> bytes:
-    """Stream-download url with timeout and hard size cap. Raises ValueError on abuse."""
+    """Stream-download url with per-read timeout, overall deadline, and size cap."""
     err = validate_public_https_url(url)
     if err:
         raise ValueError(err)
+    deadline = time.monotonic() + MAX_DOWNLOAD_SECONDS
     with requests.get(
         url,
         stream=True,
-        timeout=FETCH_TIMEOUT_SECONDS,
+        timeout=(FETCH_CONNECT_TIMEOUT_SECONDS, FETCH_READ_TIMEOUT_SECONDS),
         allow_redirects=False,  # redirects can hop to link-local/metadata
     ) as response:
         if response.status_code != 200:
@@ -87,9 +96,25 @@ def download_limited(url: str) -> bytes:
                     raise
         buf = bytearray()
         for chunk in response.iter_content(chunk_size=64 * 1024):
+            if time.monotonic() > deadline:
+                raise ValueError("Audio download timed out.")
             if not chunk:
                 continue
             buf.extend(chunk)
             if len(buf) > MAX_DOWNLOAD_BYTES:
                 raise ValueError("Audio file too large.")
+        if time.monotonic() > deadline:
+            raise ValueError("Audio download timed out.")
         return bytes(buf)
+
+
+def transcript_rate_limited(visitor_id: str) -> bool:
+    """True if this visitor should be denied another transcription this minute."""
+    from django.core.cache import cache
+
+    key = f"transcript_rate:{visitor_id or 'unknown'}"
+    used = int(cache.get(key) or 0)
+    if used >= MAX_TRANSCRIPT_PER_MINUTE:
+        return True
+    cache.set(key, used + 1, timeout=TRANSCRIPT_RATE_WINDOW_SECONDS)
+    return False

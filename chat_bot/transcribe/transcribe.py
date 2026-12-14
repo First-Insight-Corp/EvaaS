@@ -9,10 +9,22 @@ from rest_framework.permissions import IsAuthenticated
 from groq import Groq
 
 from dotenv import load_dotenv
-from chat_bot.Helper.url_fetch_limits import download_limited
+from chat_bot.Helper.url_fetch_limits import download_limited, transcript_rate_limited
 
 load_dotenv()
 client = Groq(api_key=os.getenv("GROQ_TRANSCRIBE_API_KEY", ""))
+
+
+def _visitor_id(request) -> str:
+    auth = getattr(request, "auth", None)
+    if auth is not None:
+        try:
+            vid = auth.get("visitor_id")
+            if vid:
+                return str(vid)
+        except Exception:
+            pass
+    return str(getattr(getattr(request, "user", None), "id", "") or "anon")
 
 
 @api_view(["POST"])
@@ -20,6 +32,12 @@ client = Groq(api_key=os.getenv("GROQ_TRANSCRIBE_API_KEY", ""))
 def generate_transcript(request):
     folder_path = None
     try:
+        if transcript_rate_limited(_visitor_id(request)):
+            return JsonResponse(
+                {"error": "Transcription rate limit exceeded. Try again shortly."},
+                status=429,
+            )
+
         audio_link = request.POST.get("audio_link") or (
             request.data.get("audio_link") if hasattr(request, "data") else None
         )
