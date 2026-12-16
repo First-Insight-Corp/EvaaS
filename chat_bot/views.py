@@ -4611,25 +4611,34 @@ def upload_card_api(request):
         return JsonResponse({"error": "Invalid request method"}, status=405)
 
     from django.core.cache import cache
+    from chat_bot.Helper.chat_limits import client_ip_from_request
     from chat_bot.Helper.upload_limits import (
         MAX_FILES,
         MAX_UPLOAD_BYTES,
         MAX_PDF_BYTES,
-        MAX_IMAGE_PIXELS,
-        MAX_IMAGE_DIMENSION,
-        MAX_IMAGE_FRAMES,
         UPLOADS_PER_MINUTE,
+        UnsafeImageError,
         sniff_upload_kind,
         read_header,
+        read_upload_capped,
+        safe_decode_card_image,
     )
 
     try:
         session_id = get_visitor_id_from_request(request)
-        rate_key = f"upload_card_rate:{session_id}"
-        used = int(cache.get(rate_key) or 0)
-        if used >= UPLOADS_PER_MINUTE:
-            return JsonResponse({"error": "Upload rate limit exceeded. Try again shortly."}, status=429)
-        cache.set(rate_key, used + 1, timeout=60)
+        client_ip = client_ip_from_request(request)
+        # Guest JWTs remint easily — throttle by visitor and client IP.
+        for rate_key in (
+            f"upload_card_rate:{session_id}",
+            f"upload_card_rate_ip:{client_ip}",
+        ):
+            used = int(cache.get(rate_key) or 0)
+            if used >= UPLOADS_PER_MINUTE:
+                return JsonResponse(
+                    {"error": "Upload rate limit exceeded. Try again shortly."},
+                    status=429,
+                )
+            cache.set(rate_key, used + 1, timeout=60)
 
         files = request.FILES.getlist("files")
         if not files:
@@ -4637,7 +4646,6 @@ def upload_card_api(request):
         if len(files) > MAX_FILES:
             return JsonResponse({"message": f"Only {MAX_FILES} files are allowed"}, status=400)
 
-        Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
         pdf_buffer = io.BytesIO()
         image_pages = []
 
@@ -4653,28 +4661,13 @@ def upload_card_api(request):
 
             if kind == "image":
                 try:
-                    img = Image.open(uploaded)
-                    img.verify()  # structural check without full decode
-                    uploaded.seek(0)
-                    img = Image.open(uploaded)
-                except Image.DecompressionBombError:
-                    return JsonResponse({"error": "Image exceeds safe size limits."}, status=400)
-                except Exception:
-                    return JsonResponse({"error": "Invalid image file."}, status=400)
-
-                width, height = img.size
-                if width > MAX_IMAGE_DIMENSION or height > MAX_IMAGE_DIMENSION:
-                    return JsonResponse({"error": "Image dimensions too large."}, status=400)
-                if width * height > MAX_IMAGE_PIXELS:
-                    return JsonResponse({"error": "Image exceeds safe size limits."}, status=400)
-
-                n_frames = getattr(img, "n_frames", 1) or 1
-                if n_frames > MAX_IMAGE_FRAMES:
-                    return JsonResponse({"error": "Too many image frames."}, status=400)
-
-                # Insurance cards: first frame only — never expand all frames from untrusted input.
-                img.seek(0)
-                image_pages.append(img.convert("RGB"))
+                    raw = read_upload_capped(uploaded, MAX_UPLOAD_BYTES)
+                    # Bounded decode — pixel caps alone do not limit JPEG scan work.
+                    image_pages.append(safe_decode_card_image(raw))
+                except UnsafeImageError as exc:
+                    return JsonResponse({"error": str(exc)}, status=400)
+                except ValueError as exc:
+                    return JsonResponse({"error": str(exc)}, status=400)
             else:  # pdf — accept only when no images are mixed in this request
                 if image_pages:
                     return JsonResponse(
@@ -4704,7 +4697,9 @@ def upload_card_api(request):
         response = upload_card(pdf_buffer)
         return JsonResponse(response, status=200)
     except Exception as e:
-        error_logger.error(f"upload_card_api failed: {e}", exc_info=True)
+        error_logger.error(
+            "upload_card_api failed: %s", type(e).__name__, exc_info=True
+        )
         return JsonResponse({"error": "Upload failed."}, status=500)
 
 
