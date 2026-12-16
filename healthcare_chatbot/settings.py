@@ -179,9 +179,29 @@ SESSION_EXPIRE_AT_BROWSER_CLOSE = False
 CSRF_COOKIE_SAMESITE = 'None'
 CSRF_COOKIE_SECURE = True
 
-# CORS
+# CORS — never pair allow-all origins with credentials. That lets any site read
+# cookie-authenticated responses (including /admin/ staff pages) when a staff
+# browser allows third-party cookies (SameSite=None chatbot_session).
 CORS_ALLOW_CREDENTIALS = True
-CORS_ALLOW_ALL_ORIGINS = True
+CORS_ALLOW_ALL_ORIGINS = False
+CORS_ALLOWED_ORIGINS = [
+    o.strip()
+    for o in os.getenv("CORS_ALLOWED_ORIGINS", "").split(",")
+    if o.strip()
+]
+# Reuse frame-ancestors allowlist when CORS_ALLOWED_ORIGINS is unset so embeds
+# that already opt in via CHATBOT_FRAME_ANCESTORS keep working.
+if not CORS_ALLOWED_ORIGINS:
+    CORS_ALLOWED_ORIGINS = [
+        o for o in CHATBOT_FRAME_ANCESTORS if o.startswith(("http://", "https://"))
+    ]
+CSRF_TRUSTED_ORIGINS = [
+    o.strip()
+    for o in os.getenv("CSRF_TRUSTED_ORIGINS", "").split(",")
+    if o.strip()
+] or list(CORS_ALLOWED_ORIGINS)
+# Do not attach Access-Control-Allow-* to Django admin (or other non-API HTML).
+CORS_URLS_REGEX = r"^/(?!admin(?:/|$)).*"
 
 # DRF Settings
 # REST_FRAMEWORK = {
