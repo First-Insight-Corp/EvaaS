@@ -125,10 +125,18 @@ active_ar = "\n".join(
 assert "_redact_raw_string(value, truncate=False)" not in active_ar
 assert "MAX_AUDIT_PARSE_CHARS" in active_ar
 assert "truncate=True" in active_ar
-# Oversized bodies skip json.loads entirely.
-oversized = redact_audit_body('{"x":"' + ("b" * (MAX_AUDIT_PARSE_CHARS + 100)) + '"}')
+# Oversized bodies skip json.loads and must NOT regex-scrub a raw prefix
+# (that drops key-based PHI redaction). Fail closed with an opaque omit.
+oversized = redact_audit_body(
+    '{"dob":"1990-01-01","first_name":"Pat","x":"'
+    + ("b" * (MAX_AUDIT_PARSE_CHARS + 100))
+    + '"}'
+)
 assert oversized is not None
-assert len(oversized) <= MAX_AUDIT_BODY_CHARS + 64
+assert "omitted" in oversized.lower()
+assert "1990-01-01" not in oversized
+assert "Pat" not in oversized
+assert "_redact_raw_string(stripped, truncate=True)" not in active_ar
 
 # Deep nesting must not RecursionError (would drop the whole audit record).
 assert MAX_AUDIT_DEPTH <= 64

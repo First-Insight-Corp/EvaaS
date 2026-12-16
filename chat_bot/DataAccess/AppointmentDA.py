@@ -37,6 +37,7 @@ from chat_bot.Helper.verified_patient import (
     record_otp_failure,
     clear_otp_failures,
     reserve_otp_send,
+    sms_destination_allowed,
     bot_id_from_path,
     get_otp_bound_lookup_fields,
     get_otp_bound_patient_id,
@@ -119,6 +120,26 @@ def book_appointment_api(request, session_id, path: str) -> Dict[str, Any]:
             "feedback_initiated": 0,
             "usermessage": "OTP verification required before booking.",
             "forbidden": True,
+        }
+
+    from chat_bot.Helper.chat_limits import booking_rate_limited
+    from chat_bot.Helper.verified_patient import get_verified_identity
+
+    identity = get_verified_identity(session_id) or {}
+    if booking_rate_limited(
+        session_id,
+        practice=practice,
+        identity_id=str(identity.get("identity_id") or ""),
+        request=request,
+    ):
+        return {
+            "response": "Too many booking attempts. Try again later.",
+            "error": "Too many booking attempts. Try again later.",
+            "customer_id": data.get("customer_id", "0"),
+            "feedback_initiated": 0,
+            "usermessage": "Too many booking attempts. Try again later.",
+            "forbidden": True,
+            "rate_limited": True,
         }
 
     # Do not print appointment_data / request body — contains patient demographics (PHI).
@@ -390,7 +411,12 @@ def send_otp_api(request, session_id) -> JsonResponse:
         return JsonResponse({"error": str(e)}, status=400)
     if is_sms and not phone_number.startswith("+1"):
         phone_number = "+1" + phone_number.replace("-", "").replace(" ", "")
-    
+    if is_sms and not sms_destination_allowed(phone_number):
+        return JsonResponse(
+            {"error": "SMS OTP is not available for this phone number."},
+            status=400,
+        )
+
     practice = path.split('/')[-2]
     token = get_practice_token(session_id, practice, request)
 
@@ -403,7 +429,9 @@ def send_otp_api(request, session_id) -> JsonResponse:
     }
     # Consume the send budget atomically BEFORE CB_SendOTP so concurrent
     # guests cannot all pass a stale read and exceed MAX_OTP_SENDS.
-    if not reserve_otp_send(session_id, send_challenge, request=request):
+    if not reserve_otp_send(
+        session_id, send_challenge, request=request, practice=practice
+    ):
         return JsonResponse(
             {"error": "Too many OTP requests. Try again later."},
             status=429,

@@ -58,4 +58,15 @@ if "status=403" not in book_ui and "status = 403" not in book_ui:
 else:
     print("OK: book_appointment_ui returns 403 without OTP")
 
+if "booking_rate_limited" not in book_api:
+    print("FAIL: book_appointment_api missing booking_rate_limited")
+    FAIL = True
+else:
+    print("OK: book_appointment_api rate-limits schedule writes")
+if "429" not in book_ui:
+    print("FAIL: book_appointment_ui missing 429 for booking rate limit")
+    FAIL = True
+else:
+    print("OK: book_appointment_ui returns 429 when rate-limited")
+
 raise SystemExit(1 if fail else 0)

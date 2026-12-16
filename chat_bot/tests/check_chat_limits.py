@@ -118,9 +118,15 @@ req.META = {
     "HTTP_X_FORWARDED_FOR": "198.51.100.4, 10.0.0.1",
     "REMOTE_ADDR": "203.0.113.50",
 }
-assert cl.client_ip_from_request(req) == "203.0.113.50", (
+assert cl.client_ip_exact_from_request(req) == "203.0.113.50", (
     "FAIL: must ignore client XFF when REMOTE_ADDR is not a trusted proxy"
 )
+assert cl.client_ip_from_request(req) == "203.0.113.50"
+# IPv6 clients share one /64 rate-limit bucket.
+assert cl.rate_limit_ip_key("2001:db8:1:2:aaaa:bbbb:cccc:dddd") == "2001:db8:1:2::/64"
+assert cl.rate_limit_ip_key(
+    "2001:db8:1:2:1111:2222:3333:4444"
+) == cl.rate_limit_ip_key("2001:db8:1:2:aaaa:bbbb:cccc:dddd")
 blocked = False
 for _ in range(cl.MAX_ANON_TOKENS_PER_IP_PER_MINUTE + 1):
     if cl.anonymous_token_rate_limited(request=req):
@@ -136,9 +142,10 @@ req2.META = {
     "HTTP_X_FORWARDED_FOR": "198.51.100.4, 203.0.113.9, 10.0.0.1",
     "REMOTE_ADDR": "10.0.0.1",
 }
-assert cl.client_ip_from_request(req2) == "203.0.113.9", (
+assert cl.client_ip_exact_from_request(req2) == "203.0.113.9", (
     "FAIL: trusted proxy path must not take left-most attacker XFF"
 )
+assert cl.client_ip_from_request(req2) == "203.0.113.9"
 os.environ.pop("TRUSTED_PROXIES", None)
 cl._trusted_proxy_networks.cache_clear()
 
@@ -152,6 +159,14 @@ anon = views[views.find("class AnonymousTokenView") : views.find("class Anonymou
 assert "anonymous_token_rate_limited" in anon
 assert "429" in anon
 
+assert "booking_rate_limited" in (ROOT / "Helper" / "chat_limits.py").read_text(
+    encoding="utf-8", errors="replace"
+)
+da = (ROOT / "DataAccess" / "AppointmentDA.py").read_text(encoding="utf-8", errors="replace")
+book = da[da.find("def book_appointment_api") : da.find("def book_appointment_api") + 3500]
+assert "booking_rate_limited" in book
+assert book.find("booking_rate_limited") < book.find("CB_OnlineScheduling")
+
 if errors:
     raise SystemExit("FAIL: " + "; ".join(errors))
-print("OK: chatbot + anonymous-token IP rate limits are atomic")
+print("OK: chatbot + anonymous-token IP rate limits are atomic; IPv6 /64 + booking capped")

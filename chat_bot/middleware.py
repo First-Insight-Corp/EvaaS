@@ -14,17 +14,37 @@ class FrameAncestorsMiddleware:
     def __init__(self, get_response):
         self.get_response = get_response
         ancestors = getattr(settings, "CHATBOT_FRAME_ANCESTORS", None) or ["'self'"]
-        self._csp = "frame-ancestors " + " ".join(ancestors)
+        self._embed_csp = "frame-ancestors " + " ".join(ancestors)
+        # Admin must never inherit the clinic embed allowlist (clickjacking).
+        self._admin_csp = "frame-ancestors 'none'"
 
     def __call__(self, request):
         response = self.get_response(request)
-        # Prefer CSP for framing control; do not overwrite a stricter policy if set.
+        path = (getattr(request, "path", None) or "").lstrip("/")
+        # /admin/ keeps DENY framing — clinic CHATBOT_FRAME_ANCESTORS must not override.
+        if path == "admin" or path.startswith("admin/"):
+            csp = self._admin_csp
+            response["X-Frame-Options"] = "DENY"
+        else:
+            csp = self._embed_csp
         existing = response.get("Content-Security-Policy", "")
         if "frame-ancestors" not in existing:
             response["Content-Security-Policy"] = (
-                f"{existing}; {self._csp}".strip("; ") if existing else self._csp
+                f"{existing}; {csp}".strip("; ") if existing else csp
+            )
+        elif path == "admin" or path.startswith("admin/"):
+            # Replace a looser frame-ancestors (e.g. from an earlier layer).
+            response["Content-Security-Policy"] = self._rewrite_frame_ancestors(
+                existing, self._admin_csp
             )
         return response
+
+    @staticmethod
+    def _rewrite_frame_ancestors(existing: str, replacement: str) -> str:
+        parts = [p.strip() for p in existing.split(";") if p.strip()]
+        kept = [p for p in parts if not p.lower().startswith("frame-ancestors")]
+        kept.append(replacement)
+        return "; ".join(kept)
 
 
 class RequestAuditMiddleware:
@@ -70,10 +90,10 @@ class RequestAuditMiddleware:
 
     def send_audit_log(self, request, request_time, response_body, status_code, error):
         try:
-            from chat_bot.Helper.chat_limits import client_ip_from_request
+            from chat_bot.Helper.chat_limits import client_ip_exact_from_request
 
-            # Same trusted-proxy rules as rate limits — never take raw XFF alone.
-            client_ip = client_ip_from_request(request)
+            # Exact peer for audit — not the IPv6 /64 rate-limit bucket.
+            client_ip = client_ip_exact_from_request(request)
 
             try:
                 raw_request = request.body.decode("utf-8") if request.body else None

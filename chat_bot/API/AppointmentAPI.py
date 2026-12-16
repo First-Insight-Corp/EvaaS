@@ -135,8 +135,13 @@ def book_appointment_ui(request, data):
         session_id, practice, bot_id=bot_id_from_path(path)
     ):
         return JsonResponse({"error": "OTP verification required."}, status=403)
-    
+
     response = book_appointment_api(request, session_id, path)
+    if response.get("rate_limited"):
+        return JsonResponse(
+            {"error": response.get("error") or "Too many booking attempts."},
+            status=429,
+        )
     if response.get("forbidden"):
         return JsonResponse(
             {"error": response.get("error") or "OTP verification required."},

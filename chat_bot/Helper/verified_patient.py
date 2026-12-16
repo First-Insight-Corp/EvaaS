@@ -586,11 +586,28 @@ OTP_RECIPIENT_IP_LIFETIME_TTL_SECONDS = 7 * 24 * 60 * 60  # 7 days
 OTP_RECIPIENT_LIFETIME_TTL_SECONDS = OTP_RECIPIENT_IP_LIFETIME_TTL_SECONDS
 MAX_OTP_SENDS = 3
 OTP_SEND_WINDOW_SECONDS = 15 * 60
-# Per-recipient send cap across all IPs/sessions (stops code refill via IP rotation).
-MAX_OTP_SENDS_PER_RECIPIENT = 5
 # Caps not tied to recipient — stop SMS-pumping via rotating destinations / reminted JWTs.
+# Contact-only send caps are intentionally omitted: a third party who knows the
+# phone/email must not burn the owner's receive budget (same rule as failures).
 MAX_OTP_SENDS_PER_SESSION = 5
 MAX_OTP_SENDS_PER_IP = 10
+# Tenant + global SMS budgets — attacker-controlled IP/session/recipient alone
+# must not allow uncapped billable SMS to arbitrary NANP destinations.
+MAX_OTP_SMS_PER_PRACTICE_PER_HOUR = 30
+MAX_OTP_SMS_PER_HOUR_GLOBAL = 200
+OTP_SMS_BUDGET_WINDOW_SECONDS = 60 * 60
+# +1 NANP NPAs commonly used for high-cost / premium SMS termination.
+_BLOCKED_NANP_NPA = frozenset(
+    {
+        "800", "888", "877", "866", "855", "844", "833", "822",  # toll-free (abuse)
+        "900", "976",  # premium-rate
+        "809", "829", "849",  # Dominican Republic
+        "876",  # Jamaica
+        "868",  # Trinidad
+        "264", "268", "284", "340", "345", "441", "473", "649", "664", "721",
+        "758", "767", "784", "787", "939", "869",  # Caribbean / high-cost +1
+    }
+)
 
 
 def generate_otp_code() -> str:
@@ -613,8 +630,33 @@ def otp_recipient_key(challenge: dict[str, Any]) -> str:
 
 
 def _normalize_client_ip(client_ip: Optional[str]) -> str:
-    ip = (client_ip or "").strip()
-    return ip or "unknown"
+    """Rate-limit bucket (IPv6 collapsed to /64)."""
+    from chat_bot.Helper.chat_limits import rate_limit_ip_key
+
+    return rate_limit_ip_key((client_ip or "").strip() or "unknown")
+
+
+def sms_destination_allowed(phone: str) -> bool:
+    """
+    True if this phone may receive a billable OTP SMS.
+
+    Guests can name any NANP number; block high-cost / premium NPAs and
+    non-+1 destinations (callers should already normalize to +1).
+    """
+    digits = "".join(c for c in str(phone or "") if c.isdigit())
+    if digits.startswith("1") and len(digits) == 11:
+        digits = digits[1:]
+    if len(digits) != 10:
+        return False
+    return digits[:3] not in _BLOCKED_NANP_NPA
+
+
+def _otp_send_practice_key(practice: str) -> str:
+    return f"otp_send_practice:{(practice or '').strip() or 'unknown'}"
+
+
+def _otp_send_global_sms_key() -> str:
+    return "otp_send_sms_global"
 
 
 def _otp_recipient_ip_daily_key(challenge: dict[str, Any], client_ip: str) -> str:
@@ -880,6 +922,7 @@ def otp_send_blocked(
     *,
     client_ip: Optional[str] = None,
     request=None,
+    practice: str = "",
 ) -> bool:
     """
     Read-only view of send budgets. Prefer reserve_otp_send before CB_SendOTP
@@ -892,10 +935,8 @@ def otp_send_blocked(
     ip = _normalize_client_ip(client_ip)
     # Attacker who already burned failure budget from this IP cannot keep
     # requesting codes for the same victim; the owner on another IP still can.
-    # Contact-only failure caps must not block sends (third-party lockout).
+    # Contact-only send caps must not block the owner (third-party lockout).
     if _recipient_ip_failures_at_cap(challenge, ip):
-        return True
-    if int(cache.get(_otp_send_recipient_global_key(challenge)) or 0) >= MAX_OTP_SENDS_PER_RECIPIENT:
         return True
     if int(cache.get(_otp_send_ip_key(challenge, ip)) or 0) >= MAX_OTP_SENDS:
         return True
@@ -906,6 +947,11 @@ def otp_send_blocked(
     for key in _otp_send_keys(session_id, challenge):
         if int(cache.get(key) or 0) >= MAX_OTP_SENDS:
             return True
+    if challenge.get("is_sms"):
+        if int(cache.get(_otp_send_practice_key(practice)) or 0) >= MAX_OTP_SMS_PER_PRACTICE_PER_HOUR:
+            return True
+        if int(cache.get(_otp_send_global_sms_key()) or 0) >= MAX_OTP_SMS_PER_HOUR_GLOBAL:
+            return True
     return False
 
 
@@ -915,24 +961,26 @@ def reserve_otp_send(
     *,
     client_ip: Optional[str] = None,
     request=None,
+    practice: str = "",
 ) -> bool:
     """
     Atomically consume one OTP-send slot before calling CB_SendOTP.
 
-    Check-then-record after the upstream call lets parallel guests all see the
-    old count and exceed MAX_OTP_SENDS. Reservation also bumps session-wide,
-    IP-wide, and recipient-global counters so rotating IPs cannot refill codes.
+    Budgets: per (recipient, IP), session, IP, and for SMS also practice +
+    global. No contact-only send cap — third parties must not burn the owner's
+    receive budget. Check destination with sms_destination_allowed before call.
     """
     if request is not None and not client_ip:
         client_ip = _client_ip_from_request(request)
     ip = _normalize_client_ip(client_ip)
-    # IP-scoped failure throttle only — never a contact-only failure lockout.
+    # IP-scoped failure throttle only — never a contact-only lockout.
     if _recipient_ip_failures_at_cap(challenge, ip):
         return False
+    if challenge.get("is_sms") and not sms_destination_allowed(
+        str(challenge.get("phone") or "")
+    ):
+        return False
 
-    recipient_global_count = _bump_counter(
-        _otp_send_recipient_global_key(challenge), OTP_SEND_WINDOW_SECONDS
-    )
     recipient_ip_count = _bump_counter(
         _otp_send_ip_key(challenge, ip), OTP_SEND_WINDOW_SECONDS
     )
@@ -945,12 +993,28 @@ def reserve_otp_send(
     )
     ip_count = _bump_counter(_otp_send_ip_global_key(ip), OTP_SEND_WINDOW_SECONDS)
 
+    practice_count = 0
+    global_sms = 0
+    if challenge.get("is_sms"):
+        practice_count = _bump_counter(
+            _otp_send_practice_key(practice), OTP_SMS_BUDGET_WINDOW_SECONDS
+        )
+        global_sms = _bump_counter(
+            _otp_send_global_sms_key(), OTP_SMS_BUDGET_WINDOW_SECONDS
+        )
+
     if (
-        recipient_global_count > MAX_OTP_SENDS_PER_RECIPIENT
-        or recipient_ip_count > MAX_OTP_SENDS
+        recipient_ip_count > MAX_OTP_SENDS
         or any(c > MAX_OTP_SENDS for c in session_recipient_counts)
         or session_count > MAX_OTP_SENDS_PER_SESSION
         or ip_count > MAX_OTP_SENDS_PER_IP
+        or (
+            challenge.get("is_sms")
+            and (
+                practice_count > MAX_OTP_SMS_PER_PRACTICE_PER_HOUR
+                or global_sms > MAX_OTP_SMS_PER_HOUR_GLOBAL
+            )
+        )
     ):
         return False
     return True
@@ -962,8 +1026,13 @@ def record_otp_send(
     *,
     client_ip: Optional[str] = None,
     request=None,
+    practice: str = "",
 ) -> None:
     """Legacy helper: prefer reserve_otp_send before the backend call."""
     reserve_otp_send(
-        session_id, challenge, client_ip=client_ip, request=request
+        session_id,
+        challenge,
+        client_ip=client_ip,
+        request=request,
+        practice=practice,
     )

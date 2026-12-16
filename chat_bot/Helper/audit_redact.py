@@ -376,9 +376,13 @@ def redact_audit_body(body: Optional[str]) -> Optional[str]:
         lower = stripped[:200].lower()
         if lower.startswith("<!doctype html") or lower.startswith("<html"):
             return "[omitted html response]"
-        # Oversized payloads: never json.loads / walk — truncate then regex once.
+        # Oversized payloads: never json.loads / walk, and never regex-only
+        # scrub of a raw prefix (that drops key-based PHI redaction). Omit.
         if len(stripped) > MAX_AUDIT_PARSE_CHARS:
-            return _redact_raw_string(stripped, truncate=True)
+            return (
+                f"[omitted: body too large ({len(stripped)} chars; "
+                f"max parse {MAX_AUDIT_PARSE_CHARS})]"
+            )
         try:
             parsed = json.loads(stripped)
         except (TypeError, ValueError, json.JSONDecodeError):

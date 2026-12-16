@@ -34,6 +34,12 @@ MAX_TRANSCRIBE_EMAIL_HTML_CHARS = 20_000
 MAX_CREATE_CUSTOMER_PER_SESSION_PER_HOUR = 5
 MAX_CREATE_CUSTOMER_PER_IP_PER_HOUR = 15
 CREATE_CUSTOMER_RATE_WINDOW_SECONDS = 60 * 60
+# CB_OnlineScheduling — persistent schedule writes; bound after OTP.
+MAX_BOOKINGS_PER_IDENTITY_PER_HOUR = 3
+MAX_BOOKINGS_PER_SESSION_PER_HOUR = 3
+MAX_BOOKINGS_PER_IP_PER_HOUR = 8
+MAX_BOOKINGS_PER_PRACTICE_PER_HOUR = 60
+BOOKING_RATE_WINDOW_SECONDS = 60 * 60
 # ReAct agent (temp_get_response_for_now_for_evaas) — guest can steer gpt-4o + Pinecone.
 # LangGraph recursion counts model and tool nodes; 6 ≈ a few tool rounds, not dozens.
 MAX_AGENT_RECURSION_LIMIT = 6
@@ -105,9 +111,29 @@ def _ip_in_networks(ip_str: str, networks: Sequence) -> bool:
     return any(addr in net for net in networks)
 
 
-def client_ip_from_request(request) -> str:
+def rate_limit_ip_key(ip_str: str) -> str:
     """
-    Client IP for rate limits.
+    Stable rate-limit bucket for a client address.
+
+    IPv6 allocations are typically /64; using the full address lets one /64
+    mint unlimited fresh buckets. Collapse IPv6 to its /64; leave IPv4 as-is.
+    """
+    raw = (ip_str or "").strip() or "unknown"
+    try:
+        addr = ipaddress.ip_address(raw)
+    except ValueError:
+        return raw
+    if isinstance(addr, ipaddress.IPv6Address):
+        # Unwrap IPv4-mapped so ::ffff:a.b.c.d shares the IPv4 bucket.
+        if addr.ipv4_mapped is not None:
+            return str(addr.ipv4_mapped)
+        return str(ipaddress.ip_network(f"{addr}/64", strict=False).network_address) + "/64"
+    return str(addr)
+
+
+def client_ip_exact_from_request(request) -> str:
+    """
+    Exact client IP for audit / forensics (not rate-limit bucketing).
 
     Prefer REMOTE_ADDR. X-Forwarded-For is client-controlled on direct IIS /
     FastCGI, so it is ignored unless REMOTE_ADDR is in TRUSTED_PROXIES. When a
@@ -126,6 +152,15 @@ def client_ip_from_request(request) -> str:
         if not _ip_in_networks(hop, trusted):
             return hop
     return remote
+
+
+def client_ip_from_request(request) -> str:
+    """
+    Client IP key for rate limits (IPv6 collapsed to /64).
+
+    Use client_ip_exact_from_request when the real address is required (audit).
+    """
+    return rate_limit_ip_key(client_ip_exact_from_request(request))
 
 
 def _rate_limited(key: str, limit: int, window: int) -> bool:
@@ -162,7 +197,7 @@ def chat_rate_limited(
         CHAT_RATE_WINDOW_SECONDS,
     ):
         return True
-    ip = (client_ip or "").strip() or "unknown"
+    ip = rate_limit_ip_key((client_ip or "").strip() or "unknown")
     return _rate_limited(
         f"chat_rate_ip:{ip}",
         MAX_CHAT_TURNS_PER_IP_PER_MINUTE,
@@ -174,7 +209,7 @@ def anonymous_token_rate_limited(client_ip: Optional[str] = None, request=None) 
     """Throttle unauthenticated token minting so visitors cannot be reminted at will."""
     if request is not None and not client_ip:
         client_ip = client_ip_from_request(request)
-    ip = (client_ip or "").strip() or "unknown"
+    ip = rate_limit_ip_key((client_ip or "").strip() or "unknown")
     return _rate_limited(
         f"anon_token_ip:{ip}",
         MAX_ANON_TOKENS_PER_IP_PER_MINUTE,
@@ -203,7 +238,7 @@ def tagging_rate_limited(
         TAG_RATE_WINDOW_SECONDS,
     ):
         return True
-    ip = (client_ip or "").strip() or "unknown"
+    ip = rate_limit_ip_key((client_ip or "").strip() or "unknown")
     return _rate_limited(
         f"tag_rate_ip:{ip}",
         MAX_TAG_REQUESTS_PER_IP_PER_MINUTE,
@@ -223,7 +258,7 @@ def handoff_rate_limited(
         HANDOFF_RATE_WINDOW_SECONDS,
     ):
         return True
-    ip = (client_ip or "").strip() or "unknown"
+    ip = rate_limit_ip_key((client_ip or "").strip() or "unknown")
     return _rate_limited(
         f"handoff_rate_ip:{ip}",
         MAX_HANDOFF_PER_IP_PER_HOUR,
@@ -243,7 +278,7 @@ def transcribe_email_rate_limited(
         TRANSCRIBE_EMAIL_RATE_WINDOW_SECONDS,
     ):
         return True
-    ip = (client_ip or "").strip() or "unknown"
+    ip = rate_limit_ip_key((client_ip or "").strip() or "unknown")
     return _rate_limited(
         f"transcribe_email_rate_ip:{ip}",
         MAX_TRANSCRIBE_EMAIL_PER_IP_PER_HOUR,
@@ -265,7 +300,49 @@ def create_customer_rate_limited(
         return True
     ip = (client_ip or "").strip() or "unknown"
     return _rate_limited(
-        f"create_customer_rate_ip:{ip}",
+        f"create_customer_rate_ip:{rate_limit_ip_key(ip)}",
         MAX_CREATE_CUSTOMER_PER_IP_PER_HOUR,
         CREATE_CUSTOMER_RATE_WINDOW_SECONDS,
+    )
+
+
+def booking_rate_limited(
+    session_id: str,
+    *,
+    practice: str = "",
+    identity_id: str = "",
+    client_ip: Optional[str] = None,
+    request=None,
+) -> bool:
+    """
+    Throttle CB_OnlineScheduling writes by OTP identity, visitor, IP, and practice.
+
+    OTP alone is not enough — a verified guest can still fill open slots.
+    """
+    if request is not None and not client_ip:
+        client_ip = client_ip_from_request(request)
+    ip = rate_limit_ip_key((client_ip or "").strip() or "unknown")
+    if identity_id and _rate_limited(
+        f"book_rate_identity:{identity_id}",
+        MAX_BOOKINGS_PER_IDENTITY_PER_HOUR,
+        BOOKING_RATE_WINDOW_SECONDS,
+    ):
+        return True
+    if session_id and _rate_limited(
+        f"book_rate_session:{session_id}",
+        MAX_BOOKINGS_PER_SESSION_PER_HOUR,
+        BOOKING_RATE_WINDOW_SECONDS,
+    ):
+        return True
+    if _rate_limited(
+        f"book_rate_ip:{ip}",
+        MAX_BOOKINGS_PER_IP_PER_HOUR,
+        BOOKING_RATE_WINDOW_SECONDS,
+    ):
+        return True
+    practice_key = (practice or "").strip() or "unknown"
+    return _rate_limited(
+        f"book_rate_practice:{practice_key}",
+        MAX_BOOKINGS_PER_PRACTICE_PER_HOUR,
+        BOOKING_RATE_WINDOW_SECONDS,
     )

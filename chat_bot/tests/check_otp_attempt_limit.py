@@ -79,7 +79,8 @@ from chat_bot.Helper.verified_patient import (  # noqa: E402
     MAX_OTP_RECIPIENT_FAILURES_LIFETIME,
     MAX_OTP_SENDS,
     MAX_OTP_SENDS_PER_IP,
-    MAX_OTP_SENDS_PER_RECIPIENT,
+    MAX_OTP_SMS_PER_HOUR_GLOBAL,
+    MAX_OTP_SMS_PER_PRACTICE_PER_HOUR,
     OTP_CODE_DIGITS,
     OTP_RECIPIENT_FAILURE_TTL_SECONDS,
     OTP_RECIPIENT_IP_LIFETIME_TTL_SECONDS,
@@ -95,6 +96,7 @@ from chat_bot.Helper.verified_patient import (  # noqa: E402
     remember_otp_challenge,
     reserve_otp_attempt,
     reserve_otp_send,
+    sms_destination_allowed,
 )
 
 challenge = {
@@ -149,8 +151,12 @@ assert OTP_RECIPIENT_LIFETIME_TTL_SECONDS == OTP_RECIPIENT_IP_LIFETIME_TTL_SECON
 assert OTP_RECIPIENT_FAILURE_TTL_SECONDS >= 24 * 60 * 60
 assert MAX_OTP_RECIPIENT_FAILURES > MAX_OTP_ATTEMPTS
 assert MAX_OTP_RECIPIENT_FAILURES_LIFETIME > MAX_OTP_RECIPIENT_FAILURES
-assert MAX_OTP_SENDS_PER_RECIPIENT >= MAX_OTP_SENDS
+assert MAX_OTP_SMS_PER_PRACTICE_PER_HOUR >= MAX_OTP_SENDS
+assert MAX_OTP_SMS_PER_HOUR_GLOBAL >= MAX_OTP_SMS_PER_PRACTICE_PER_HOUR
 assert OTP_CODE_DIGITS >= 6
+assert sms_destination_allowed("+15551234567")
+assert not sms_destination_allowed("+18005551212"), "FAIL: toll-free SMS must be blocked"
+assert not sms_destination_allowed("+18095551212"), "FAIL: high-cost NANP SMS must be blocked"
 assert otp_code_is_well_formed(generate_otp_code())
 assert not otp_code_is_well_formed("1234")
 assert not otp_code_is_well_formed("1234567")
@@ -298,7 +304,7 @@ assert not reserve_otp_send(
     "sess-send", send_ch, client_ip="203.0.113.77"
 ), "FAIL: concurrent-style sends exceeded MAX_OTP_SENDS after reservation"
 
-# Rotating IPs cannot refill OTP sends for the same recipient.
+# Contact-only send caps must stay gone (third-party must not burn owner budget).
 _store.clear()
 _cache_data.clear()
 send_victim = {
@@ -307,13 +313,20 @@ send_victim = {
     "phone": "5553334444",
     "email": "",
 }
-for i in range(MAX_OTP_SENDS_PER_RECIPIENT):
+for i in range(MAX_OTP_SENDS + 2):
     assert reserve_otp_send(
-        f"sess-r-{i}", send_victim, client_ip=f"198.51.100.{i + 1}"
+        f"sess-r-{i}",
+        send_victim,
+        client_ip=f"198.51.100.{i + 1}",
+        practice="practice-a",
     ), i
-assert not reserve_otp_send(
-    "sess-r-extra", send_victim, client_ip="203.0.113.55"
-), "FAIL: recipient-global OTP send cap missing across IPs"
+# Owner on a fresh IP/session can still send (no contact-only lockout).
+assert reserve_otp_send(
+    "sess-owner",
+    send_victim,
+    client_ip="203.0.113.55",
+    practice="practice-a",
+), "FAIL: contact-only send lockout blocks owner"
 
 # Rotating recipients still hits the IP-wide send cap (SMS-pumping defence).
 _store.clear()
@@ -325,12 +338,47 @@ for i in range(MAX_OTP_SENDS_PER_IP):
         "phone": f"555000{i:04d}"[-10:],
         "email": "",
     }
-    assert reserve_otp_send(f"sess-{i}", ch_i, client_ip="203.0.113.88"), i
+    assert reserve_otp_send(
+        f"sess-{i}", ch_i, client_ip="203.0.113.88", practice="practice-b"
+    ), i
 assert not reserve_otp_send(
     "sess-extra",
     {"is_sms": True, "is_email": False, "phone": "5559998888", "email": ""},
     client_ip="203.0.113.88",
+    practice="practice-b",
 ), "FAIL: IP-wide OTP send cap missing"
+
+# Blocked / high-cost SMS destinations must not consume a send slot.
+_store.clear()
+_cache_data.clear()
+assert not reserve_otp_send(
+    "sess-premium",
+    {"is_sms": True, "is_email": False, "phone": "+18005551212", "email": ""},
+    client_ip="203.0.113.10",
+    practice="practice-c",
+), "FAIL: premium/toll-free SMS destination accepted"
+
+# Practice SMS budget bounds billable sends across reminted visitors/IPs.
+_store.clear()
+_cache_data.clear()
+for i in range(MAX_OTP_SMS_PER_PRACTICE_PER_HOUR):
+    assert reserve_otp_send(
+        f"sess-p-{i}",
+        {
+            "is_sms": True,
+            "is_email": False,
+            "phone": f"555100{i:04d}"[-10:],
+            "email": "",
+        },
+        client_ip=f"198.51.100.{(i % 200) + 1}",
+        practice="practice-budget",
+    ), i
+assert not reserve_otp_send(
+    "sess-p-extra",
+    {"is_sms": True, "is_email": False, "phone": "5558887777", "email": ""},
+    client_ip="203.0.113.99",
+    practice="practice-budget",
+), "FAIL: practice SMS budget missing"
 
 src = (ROOT / "DataAccess" / "AppointmentDA.py").read_text(encoding="utf-8", errors="replace")
 send = src[src.find("def send_otp_api") : src.find("def validate_otp_api")]
@@ -361,13 +409,16 @@ assert "MAX_OTP_RECIPIENT_FAILURES_GLOBAL" not in code
 assert "MAX_OTP_RECIPIENT_FAILURES_CUMULATIVE" not in code
 assert "_recipient_global_failures_at_cap" not in code
 assert "10 * 365" not in code and "10*365" not in code
-assert "otp_send_recipient:" in code
+assert "otp_send_practice:" in code
+assert "otp_send_sms_global" in code
+assert "MAX_OTP_SENDS_PER_RECIPIENT" not in code
 assert "OTP_CODE_DIGITS" in code
 assert "def reserve_otp_send" in code
 assert "def generate_otp_code" in code
+assert "def sms_destination_allowed" in code
 assert "otp_send_ip:" in code
 assert "clear_otp_challenge(session_id)" in code
 print(
-    "OK: OTP uses 6-digit keyspace + IP-scoped guess caps "
-    "(no contact-only failure lockout)"
+    "OK: OTP uses 6-digit keyspace + IP-scoped caps + SMS budgets "
+    "(no contact-only send/failure lockout)"
 )
