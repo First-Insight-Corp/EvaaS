@@ -90,7 +90,7 @@ def book_appointment_api(request, session_id, path: str) -> Dict[str, Any]:
         strIsNewPatient = "True"
     
 
-    print(f"Appt rescheduled here ::::::::::::::: {isReschedule}")
+    # Do not print appointment_data / request body — contains patient demographics (PHI).
     appointment_data = {
         "OpenSlotId": str(data.get('open_slot_id', '')),
         "ApptDate": str(data.get('from_date', '')),
@@ -105,7 +105,6 @@ def book_appointment_api(request, session_id, path: str) -> Dict[str, Any]:
         "locationId": str(data.get('location_selected', '')),
         "isNewPatient":strIsNewPatient,
     }
-    print(f"Reschedule data ::::::::::::::: {appointment_data}")
     response = requests.post(
         f"{base_url}api/Appointment/CB_OnlineScheduling",
         json=appointment_data,
@@ -544,7 +543,7 @@ def cancel_appointment_api(request, session_id) -> Dict[str, Any]:
     Returns a dictionary with response status and additional information.
     """
     data = json.loads(request.body.decode('utf-8'))
-    print(f"Data for cancel appointment ::::::::::::::: {data}")
+    # Do not print cancel request body — contains patient / appointment PHI.
     # Required fields validation
     schedule_id = data.get('schedule_id')
     patient_id = data.get('patient_id')

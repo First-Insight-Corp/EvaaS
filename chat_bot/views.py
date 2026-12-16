@@ -3442,7 +3442,7 @@ def get_optical_order_status_ui(request):
         dob = data.get('dob', '')
         phone_number = data.get('phone_number', '')
         email = data.get('email', '')
-        print(f"Patient number here ::::::::::::::::::::: {patient_number}")
+        # Do not print patient_number / demographics — PHI.
 
         log_event(path, "Function call : get_optical_order_status_ui (file Name : views.py)", 151, session_id)
 
@@ -3483,7 +3483,11 @@ def get_optical_order_status_ui(request):
 
                     return JsonResponse({"response": data})
                 except Exception as e:
-                    print(f'Error from get_optical_order_status_ui while formatting response for chathistory :::: {e}')
+                    error_logger.error(
+                        "get_optical_order_status_ui format error: %s",
+                        type(e).__name__,
+                        exc_info=True,
+                    )
                     return JsonResponse({"error": "Error formatting response."}, status=500)
             else:
                 resp = f"No Optical order status data found for user : {first_name} {last_name}.\n\n"
@@ -3495,7 +3499,7 @@ def get_optical_order_status_ui(request):
                     f"  - Email: {email}\n"
                     f"\n"
                 )
-                print(f"Response here optical order status :::: {resp}")
+                # Do not print resp — embeds name/DOB/phone/email (PHI).
                 update_chat_history(request, session_id, "assistant", resp)
                 practice_token = get_practice_token(session_id, practice, request)
                 # chat_sent(resp , session_id , customer_id, chat_source)
@@ -3504,9 +3508,14 @@ def get_optical_order_status_ui(request):
                 api_event.clear()
                 return JsonResponse({"response": "No Optical order status data found for this user."})
         else:
-            error_message = f"Error {response.status_code}: {response.text}"
-            print(f"External API Error: {error_message}")
-            return JsonResponse({"error": error_message}, status=response.status_code)
+            error_logger.error(
+                "get_optical_order_status_ui upstream status=%s",
+                response.status_code,
+            )
+            return JsonResponse(
+                {"error": f"Error {response.status_code}: upstream request failed."},
+                status=response.status_code,
+            )
 
     else:
         return JsonResponse({"error": "Only GET requests are allowed."}, status=405)
@@ -4060,8 +4069,11 @@ def get_patient_appointment_status(request):
         token = get_welcomeform_token(practice, request, session_id)
         
     except Exception as e:
-        error_logger.error(f'Error in get_patient_appointment_status 1: {e}', exc_info=True)
-        print(f"Error fetching the practice or token: {e}")
+        error_logger.error(
+            "Error in get_patient_appointment_status 1: %s",
+            type(e).__name__,
+            exc_info=True,
+        )
         all_appointments_str = "User Not Found, Failed to get appointment."
         return JsonResponse({"response": all_appointments_str})
 
@@ -4092,8 +4104,11 @@ def get_patient_appointment_status(request):
         response = requests.get(get_appointment_url, headers=headers)
         response.raise_for_status()
     except Exception as e:
-        error_logger.error(f'Error in get_patient_appointment_status 2 : {e}', exc_info=True)
-        print(f"An error occurred in API call to get appointment: {e}")
+        error_logger.error(
+            "Error in get_patient_appointment_status 2: %s",
+            type(e).__name__,
+            exc_info=True,
+        )
         return JsonResponse({"error": "Failed to get appointment."}, status=500)
 
     # Check if response status is 200 (OK)
@@ -4120,7 +4135,7 @@ def get_patient_appointment_status(request):
         # all_appointments_str = "Your Appointment Status is here : \n".join(formatted_appointments)
         header = f"Your Appointment Status is here : \nName: {first_name} {last_name}\n\n"
         all_appointments_str = header + "\n".join(formatted_appointments)
-        print(f"Response from the patient appt status here :::::::::::: {all_appointments_str}")
+        # Do not print all_appointments_str — embeds name and appointment details (PHI).
 
         try:  
             # practice_token = get_practice_token(practice, request)
@@ -4133,7 +4148,11 @@ def get_patient_appointment_status(request):
             history_update(request, practice, all_appointments_str, customer_id, session_id, chat_source, path,phone_number)
 
         except Exception as e:
-            error_logger.error(f'Error in get_patient_appointment_status 3: {e}', exc_info=True)
+            error_logger.error(
+                "Error in get_patient_appointment_status 3: %s",
+                type(e).__name__,
+                exc_info=True,
+            )
             JsonResponse({"error": "error while updating chat history in api"})
         
                 
