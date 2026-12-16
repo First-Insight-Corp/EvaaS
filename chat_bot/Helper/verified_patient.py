@@ -14,6 +14,8 @@ from chat_bot.redis_session import (
 
 VERIFIED_IDENTITY_KEY = "verified_identity"
 OTP_CHALLENGE_KEY = "otp_challenge"
+# Ties visitor-keyed PHI (history / UserProfile) to the OTP identity that produced it.
+PHI_OWNER_IDENTITY_KEY = "phi_owner_identity_id"
 OTP_SUCCESS = "One-Time Password (OTP) validated successfully."
 # Absolute max age for OTP ownership on a guest JWT (shared kiosk / family PC).
 # Independent of Redis hash TTL — other session writes must not extend OTP life.
@@ -57,12 +59,62 @@ def bot_id_from_path(path: str) -> str:
     return parts[-1] if parts else ""
 
 
+def clear_visitor_phi_state(session_id: Optional[str]) -> None:
+    """
+    Drop PHI keyed only by the long-lived guest visitor_id.
+
+    Chat history / profile rows outlive OTP unless scrubbed here — shared browsers
+    would otherwise show the previous patient's demographics and appointments.
+    """
+    if not session_id or is_page_bootstrap_session(session_id):
+        return
+    for key in (
+        f"history_{session_id}",
+        f"user_message_{session_id}",
+        f"step{session_id}",
+        f"step_{session_id}",
+        PHI_OWNER_IDENTITY_KEY,
+    ):
+        try:
+            redis_delete(session_id, key)
+        except Exception:
+            pass
+    try:
+        from chat_bot.models import ChatHistory, UserProfile
+
+        UserProfile.objects.filter(session_id=session_id).delete()
+        ChatHistory.objects.filter(session_id=session_id).delete()
+    except Exception:
+        # Tests / import-time without Django — Redis scrub above still applies.
+        pass
+
+
 def clear_verified_identity(session_id: Optional[str]) -> None:
     """End OTP ownership for this visitor (reset / end-chat / expiry)."""
     if not session_id or is_page_bootstrap_session(session_id):
         return
     redis_delete(session_id, VERIFIED_IDENTITY_KEY)
     clear_otp_challenge(session_id)
+    # PHI must not survive the OTP identity that authorized it.
+    clear_visitor_phi_state(session_id)
+
+
+def ensure_visitor_phi_scope(session_id: Optional[str]) -> None:
+    """
+    Before serving visitor-keyed chat/profile PHI, drop it if the OTP owner expired
+    or was replaced. Pre-OTP FAQ history (no phi owner stamp) is left alone.
+    """
+    if not session_id or is_page_bootstrap_session(session_id):
+        return
+    owner = redis_get(session_id, PHI_OWNER_IDENTITY_KEY)
+    identity = get_verified_identity(session_id)
+    if owner in (None, ""):
+        # Legacy: OTP still valid but stamp missing — bind now so expiry can scrub.
+        if identity and identity.get("identity_id"):
+            redis_set(session_id, PHI_OWNER_IDENTITY_KEY, str(identity["identity_id"]))
+        return
+    if not identity or str(identity.get("identity_id") or "") != str(owner):
+        clear_visitor_phi_state(session_id)
 
 
 def get_verified_identity(session_id: str) -> Optional[dict[str, Any]]:
@@ -206,6 +258,9 @@ def store_otp_verified_identity(
         raise ValueError("OTP challenge is bound to a different bot")
     if str(challenge.get("account_id") or "") != str(account_id):
         raise ValueError("OTP challenge is bound to a different account")
+    # New OTP cycle on the same guest JWT — drop any prior patient's PHI first.
+    clear_visitor_phi_state(session_id)
+    identity_id = str(uuid.uuid4())
     redis_set(
         session_id,
         VERIFIED_IDENTITY_KEY,
@@ -214,7 +269,7 @@ def store_otp_verified_identity(
             "bot_id": str(bot_id),
             "account_id": str(account_id),
             # Stable id for compare-and-swap binds — do not reuse across OTP cycles.
-            "identity_id": str(uuid.uuid4()),
+            "identity_id": identity_id,
             # Wall-clock start of OTP ownership — never refreshed by later binds.
             "verified_at": time.time(),
             "phone": phone,
@@ -226,6 +281,7 @@ def store_otp_verified_identity(
             "customer_id": None,
         },
     )
+    redis_set(session_id, PHI_OWNER_IDENTITY_KEY, identity_id)
     clear_otp_challenge(session_id)
 
 

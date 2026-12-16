@@ -520,11 +520,18 @@ def chat_history(request, session_id=None):
 
 # Function to retrieve chat history for processing
 def get_chat_history_1(request, session_id):
+    # PHI in history_{visitor} must not outlive the OTP identity that produced it.
+    from chat_bot.Helper.verified_patient import ensure_visitor_phi_scope
+
+    ensure_visitor_phi_scope(session_id)
     # return request.session.get(f"history_{session_id}", [])
     return redis_get(session_id, f"history_{session_id}") or []
 
 # Function to update chat history
 def update_chat_history(request, session_id, role, content):
+    from chat_bot.Helper.verified_patient import ensure_visitor_phi_scope
+
+    ensure_visitor_phi_scope(session_id)
     try:
         # if request.session[f"step{session_id}"] == 'start':
         step = redis_get(session_id, f"step{session_id}")
@@ -573,6 +580,9 @@ def get_information(user_message, request, session_id, path):
 
     from chat_bot.Helper.chat_limits import llm_context, truncate_chat_input
 
+    from chat_bot.Helper.verified_patient import ensure_visitor_phi_scope
+
+    ensure_visitor_phi_scope(session_id)
     context = llm_context(get_chat_history_1(request, session_id))
     user_message = truncate_chat_input(user_message)
     # Never log full conversation context or user profile rows (PHI).
@@ -1174,7 +1184,9 @@ def get_information(user_message, request, session_id, path):
 
                 
 def get_chat_history( session_id):
+    from chat_bot.Helper.verified_patient import ensure_visitor_phi_scope
 
+    ensure_visitor_phi_scope(session_id)
     chat_history = ChatHistory.objects.filter(session_id=session_id).order_by('timestamp')
     # Format chat history for response
     formatted_history = ""
@@ -3068,6 +3080,11 @@ def chatbot_view(request):
         
         if not session_id:
             session_id = "66af8813-cd41-4235-b9be-5712f6f96d6f"
+
+        # Drop OTP-linked PHI if the guest JWT outlived the verified identity.
+        from chat_bot.Helper.verified_patient import ensure_visitor_phi_scope
+
+        ensure_visitor_phi_scope(session_id)
 
         # Guest tokens are free — throttle by visitor and client IP (visitor_id is remintable).
         if not save_only and chat_rate_limited(session_id, request=request):
