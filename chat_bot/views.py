@@ -4715,35 +4715,26 @@ def upload_card_api(request):
     if request.method != "POST":
         return JsonResponse({"error": "Invalid request method"}, status=405)
 
-    from django.core.cache import cache
-    from chat_bot.Helper.chat_limits import client_ip_from_request
     from chat_bot.Helper.upload_limits import (
         MAX_FILES,
         MAX_UPLOAD_BYTES,
         MAX_PDF_BYTES,
-        UPLOADS_PER_MINUTE,
         UnsafeImageError,
         sniff_upload_kind,
         read_header,
         read_upload_capped,
         safe_decode_card_image,
+        upload_card_rate_limited,
     )
 
     try:
         session_id = get_visitor_id_from_request(request)
-        client_ip = client_ip_from_request(request)
-        # Guest JWTs remint easily — throttle by visitor and client IP.
-        for rate_key in (
-            f"upload_card_rate:{session_id}",
-            f"upload_card_rate_ip:{client_ip}",
-        ):
-            used = int(cache.get(rate_key) or 0)
-            if used >= UPLOADS_PER_MINUTE:
-                return JsonResponse(
-                    {"error": "Upload rate limit exceeded. Try again shortly."},
-                    status=429,
-                )
-            cache.set(rate_key, used + 1, timeout=60)
+        # Guest JWTs remint easily — atomic visitor+IP throttle (add+incr).
+        if upload_card_rate_limited(session_id, request=request):
+            return JsonResponse(
+                {"error": "Upload rate limit exceeded. Try again shortly."},
+                status=429,
+            )
 
         files = request.FILES.getlist("files")
         if not files:
