@@ -70,9 +70,10 @@ class RequestAuditMiddleware:
 
     def send_audit_log(self, request, request_time, response_body, status_code, error):
         try:
-            client_ip = request.META.get("HTTP_X_FORWARDED_FOR")
-            if client_ip:
-                client_ip = client_ip.split(",")[0]
+            from chat_bot.Helper.chat_limits import client_ip_from_request
+
+            # Same trusted-proxy rules as rate limits — never take raw XFF alone.
+            client_ip = client_ip_from_request(request)
 
             try:
                 raw_request = request.body.decode("utf-8") if request.body else None

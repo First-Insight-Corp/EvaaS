@@ -1,7 +1,10 @@
 """Bounds for guest chat volume and LLM context size."""
 from __future__ import annotations
 
-from typing import Any, List, Optional
+import ipaddress
+import os
+from functools import lru_cache
+from typing import Any, List, Optional, Sequence
 
 # Keep these tight: guest tokens are free and every turn replays history to gpt-4o.
 MAX_CHAT_INPUT_CHARS = 2000
@@ -52,12 +55,55 @@ def llm_context(history: List[Any]) -> List[Any]:
     return trim_history(history, MAX_LLM_CONTEXT_MESSAGES)
 
 
+@lru_cache(maxsize=1)
+def _trusted_proxy_networks() -> tuple:
+    """
+    Optional TRUSTED_PROXIES env: comma-separated IPs/CIDRs of reverse proxies
+    allowed to set X-Forwarded-For. Empty (default) means IIS/direct clients —
+    never trust client-supplied XFF.
+    """
+    raw = (os.getenv("TRUSTED_PROXIES") or "").strip()
+    nets = []
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            nets.append(ipaddress.ip_network(part, strict=False))
+        except ValueError:
+            continue
+    return tuple(nets)
+
+
+def _ip_in_networks(ip_str: str, networks: Sequence) -> bool:
+    try:
+        addr = ipaddress.ip_address((ip_str or "").strip())
+    except ValueError:
+        return False
+    return any(addr in net for net in networks)
+
+
 def client_ip_from_request(request) -> str:
-    """Best-effort client IP for rate limits (X-Forwarded-For when present)."""
-    forwarded = (getattr(request, "META", {}) or {}).get("HTTP_X_FORWARDED_FOR") or ""
-    if forwarded:
-        return forwarded.split(",")[0].strip() or "unknown"
-    return ((getattr(request, "META", {}) or {}).get("REMOTE_ADDR") or "unknown").strip()
+    """
+    Client IP for rate limits.
+
+    Prefer REMOTE_ADDR. X-Forwarded-For is client-controlled on direct IIS /
+    FastCGI, so it is ignored unless REMOTE_ADDR is in TRUSTED_PROXIES. When a
+    trusted proxy is the peer, peel trusted hops from the right of XFF and use
+    the first untrusted address (not the left-most attacker-chosen value).
+    """
+    meta = getattr(request, "META", {}) or {}
+    remote = (meta.get("REMOTE_ADDR") or "").strip() or "unknown"
+    forwarded = (meta.get("HTTP_X_FORWARDED_FOR") or "").strip()
+    trusted = _trusted_proxy_networks()
+    if not forwarded or not trusted or not _ip_in_networks(remote, trusted):
+        return remote
+
+    parts = [p.strip() for p in forwarded.split(",") if p.strip()]
+    for hop in reversed(parts):
+        if not _ip_in_networks(hop, trusted):
+            return hop
+    return remote
 
 
 def _rate_limited(key: str, limit: int, window: int) -> bool:

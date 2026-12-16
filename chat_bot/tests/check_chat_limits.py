@@ -62,15 +62,39 @@ for i in range(cl.MAX_CHAT_TURNS_PER_IP_PER_MINUTE + 1):
 assert blocked, "FAIL: chat_rate_limited must cap by client IP across reminted visitors"
 
 _cache.clear()
+# Direct IIS / FastCGI: spoofed XFF must not partition IP budgets.
+import os
+
+os.environ.pop("TRUSTED_PROXIES", None)
+cl._trusted_proxy_networks.cache_clear()
 req = MagicMock()
-req.META = {"HTTP_X_FORWARDED_FOR": "198.51.100.4, 10.0.0.1", "REMOTE_ADDR": "10.0.0.1"}
-assert cl.client_ip_from_request(req) == "198.51.100.4"
+req.META = {
+    "HTTP_X_FORWARDED_FOR": "198.51.100.4, 10.0.0.1",
+    "REMOTE_ADDR": "203.0.113.50",
+}
+assert cl.client_ip_from_request(req) == "203.0.113.50", (
+    "FAIL: must ignore client XFF when REMOTE_ADDR is not a trusted proxy"
+)
 blocked = False
 for _ in range(cl.MAX_ANON_TOKENS_PER_IP_PER_MINUTE + 1):
     if cl.anonymous_token_rate_limited(request=req):
         blocked = True
         break
 assert blocked, "FAIL: anonymous token minting must be IP-throttled"
+
+# Behind a configured trusted proxy: use the rightmost untrusted XFF hop.
+os.environ["TRUSTED_PROXIES"] = "10.0.0.1/32"
+cl._trusted_proxy_networks.cache_clear()
+req2 = MagicMock()
+req2.META = {
+    "HTTP_X_FORWARDED_FOR": "198.51.100.4, 203.0.113.9, 10.0.0.1",
+    "REMOTE_ADDR": "10.0.0.1",
+}
+assert cl.client_ip_from_request(req2) == "203.0.113.9", (
+    "FAIL: trusted proxy path must not take left-most attacker XFF"
+)
+os.environ.pop("TRUSTED_PROXIES", None)
+cl._trusted_proxy_networks.cache_clear()
 
 views = (ROOT / "views.py").read_text(encoding="utf-8", errors="replace")
 chunk = views[views.find("def chatbot_view") : views.find("def chatbot_view") + 1400]
