@@ -348,19 +348,29 @@ def credentials_match_verified_identity(
     return str(identity["account_id"]) == str(account_id)
 
 
+def get_otp_bound_patient_id(
+    session_id: str, practice: str, bot_id: Optional[str] = None
+) -> Optional[str]:
+    """Patient number proved via OTP for this visitor+bot — never trust the client."""
+    identity = get_verified_identity(session_id)
+    if not identity or not _identity_scoped_to_request(identity, practice, bot_id):
+        return None
+    verified = identity.get("patient_id")
+    if verified in (None, ""):
+        return None
+    return str(verified)
+
+
 def session_owns_patient(
     session_id: str,
     practice: str,
     patient_id: Any,
     bot_id: Optional[str] = None,
 ) -> bool:
-    identity = get_verified_identity(session_id)
-    if not identity or not _identity_scoped_to_request(identity, practice, bot_id):
+    verified = get_otp_bound_patient_id(session_id, practice, bot_id=bot_id)
+    if verified is None:
         return False
-    verified = identity.get("patient_id")
-    if verified in (None, ""):
-        return False
-    return str(verified) == str(patient_id)
+    return verified == str(patient_id)
 
 
 def deny_unbound_patient(

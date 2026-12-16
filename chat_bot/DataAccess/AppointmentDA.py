@@ -30,13 +30,13 @@ from chat_bot.Helper.verified_patient import (
     otp_response_is_success,
     deny_unbound_patient,
     deny_unbound_customer,
-    session_owns_patient,
     reserve_otp_attempt,
     record_otp_failure,
     clear_otp_failures,
     reserve_otp_send,
     bot_id_from_path,
     get_otp_bound_lookup_fields,
+    get_otp_bound_patient_id,
     _norm_phone,
     _norm_email,
 )
@@ -564,7 +564,39 @@ def get_patient_appointment_api(request, session_id) -> JsonResponse:
 
 
 
-# [Previous optimized code remains the same until the end]
+def _schedule_belongs_to_patient(token: str, patient_id: Any, schedule_id: Any) -> bool:
+    """Confirm ptScheduleID appears on CB_getAppointment for the OTP-bound patient."""
+    try:
+        response = requests.get(
+            f"{base_url}api/Appointment/CB_getAppointment",
+            params={"patientNumber": patient_id},
+            headers=get_headers(token),
+            timeout=30,
+        )
+        if response.status_code != 200:
+            return False
+        rows = response.json()
+        if not isinstance(rows, list):
+            return False
+        target = str(schedule_id)
+        for item in rows:
+            if not isinstance(item, dict):
+                continue
+            for key in (
+                "patientScheduleId",
+                "ptScheduleID",
+                "PtScheduleID",
+                "scheduleId",
+                "ScheduleID",
+                "appointmentId",
+                "appointmentID",
+            ):
+                if key in item and str(item.get(key)) == target:
+                    return True
+        return False
+    except Exception:
+        return False
+
 
 @api_error_handler
 def cancel_appointment_api(request, session_id) -> Dict[str, Any]:
@@ -574,50 +606,80 @@ def cancel_appointment_api(request, session_id) -> Dict[str, Any]:
     """
     data = json.loads(request.body.decode('utf-8'))
     # Do not print cancel request body — contains patient / appointment PHI.
-    # Required fields validation
     schedule_id = data.get('schedule_id')
-    patient_id = data.get('patient_id')
-    
-    if not schedule_id or not patient_id:
-        error_logger.error("Missing required fields for appointment cancellation", 
-                         extra={"schedule_id": bool(schedule_id), "patient_id": bool(patient_id)})
-        return {"response": "Failed to cancel appointment: Missing required information", 'feedback_initiated': 0}
-    
-    # Get practice information and token
-    practice = data['path'].split('/')[-2]
-    bot_id = bot_id_from_path(data.get("path", ""))
-    if not session_owns_patient(session_id, practice, patient_id, bot_id=bot_id):
+    if not schedule_id:
         error_logger.error(
-            "Cancel blocked: session is not bound to this patient after OTP",
-            extra={"patient_id": patient_id, "practice": practice},
+            "Missing schedule_id for appointment cancellation",
+            extra={"schedule_id": bool(schedule_id)},
+        )
+        return {
+            "response": "Failed to cancel appointment: Missing required information",
+            "feedback_initiated": 0,
+        }
+
+    path = data.get("path") or ""
+    practice = path.split("/")[-2] if "/" in path else ""
+    bot_id = bot_id_from_path(path)
+    # Always cancel as the OTP-bound patient — never the request's patient_id.
+    bound_patient_id = get_otp_bound_patient_id(session_id, practice, bot_id=bot_id)
+    if not bound_patient_id:
+        error_logger.error(
+            "Cancel blocked: no OTP-bound patient on session",
+            extra={"practice": practice},
         )
         return {"response": "Not authorized for this patient.", "feedback_initiated": 0}
+
+    client_patient_id = data.get("patient_id")
+    if client_patient_id not in (None, "") and str(client_patient_id) != str(
+        bound_patient_id
+    ):
+        error_logger.error(
+            "Cancel blocked: client patient_id does not match OTP binding",
+            extra={"practice": practice},
+        )
+        return {"response": "Not authorized for this patient.", "feedback_initiated": 0}
+
     token = get_welcomeform_token(practice, request, session_id)
-    error_logger.info(f"Retrieved token for appointment cancellation", extra={"token_present": bool(token)})
-    
-    # Make API call to cancel appointment
+    if not token:
+        return {
+            "response": "Failed to cancel appointment: practice authentication failed",
+            "feedback_initiated": 0,
+        }
+    error_logger.info(
+        "Retrieved token for appointment cancellation",
+        extra={"token_present": True},
+    )
+
+    # Ownership of the appointment itself — patient label alone is not enough.
+    if not _schedule_belongs_to_patient(token, bound_patient_id, schedule_id):
+        error_logger.error(
+            "Cancel blocked: schedule_id not listed for OTP-bound patient",
+            extra={"practice": practice},
+        )
+        return {
+            "response": "Not authorized for this appointment.",
+            "feedback_initiated": 0,
+        }
+
     response = requests.post(
         f"{base_url}api/Appointment/CB_CancelAppointment",
         params={
-            "patientNumber": patient_id,
-            "ptScheduleID": schedule_id
+            "patientNumber": bound_patient_id,
+            "ptScheduleID": schedule_id,
         },
-        headers=get_headers(token)
+        headers=get_headers(token),
     )
-    
+
     response_data = response.json()
-    
+
     if not response_data.get("status"):
         return {
             "response": "Failed to cancel appointment.",
-            'feedback_initiated': 0,
-            "customer_id": data.get('customer_id')
+            "feedback_initiated": 0,
+            "customer_id": data.get("customer_id"),
         }
-    
-    # Handle non-rescheduling case
-    if not data.get('IsAppointmentIsReschedule'):
-        practice_token = get_practice_token(session_id, practice, request)
-        
+
+    if not data.get("IsAppointmentIsReschedule"):
         usermessage = (
             f"Appointment canceled successfully for : \nName: {data.get('first_name')} {data.get('last_name')}\n"
             f"Location: {data.get('selected_location_name')}\n"
@@ -626,21 +688,20 @@ def cancel_appointment_api(request, session_id) -> Dict[str, Any]:
             f"Date: {data.get('appt_date')}\n"
             f"Time: {data.get('appt_time')}"
         )
-        
+
         update_chat_history(request, session_id, "assistant", usermessage)
         show_custom_message("Appointment canceled successfully : cancel_appointment_api")
-        
+
         return {
             "response": usermessage,
-            'feedback_initiated': 1,
-            "customer_id": data.get('customer_id')
+            "feedback_initiated": 1,
+            "customer_id": data.get("customer_id"),
         }
-    
-    # Handle rescheduling case
+
     return {
         "response": "Appointment cancelled successfully.",
-        'feedback_initiated': 0,
-        "customer_id": data.get('customer_id')
+        "feedback_initiated": 0,
+        "customer_id": data.get("customer_id"),
     }
 
 
