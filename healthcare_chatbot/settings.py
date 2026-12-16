@@ -262,13 +262,15 @@ SIMPLE_JWT = {
 #     'content-type',
 # ]
 
-# ScoutAPM Settings
-SCOUT_MONITOR = True
+# ScoutAPM — key from env only; never commit SCOUT_KEY literals.
+# Rotate any historically exposed Scout agent keys in the Scout dashboard.
 SCOUT_KEY = (os.getenv("SCOUT_KEY") or "").strip()
-SCOUT_NAME = "EVAA"
-    
-    
-    
+SCOUT_NAME = (os.getenv("SCOUT_NAME") or "EVAA").strip() or "EVAA"
+SCOUT_MONITOR = bool(SCOUT_KEY) and (
+    (os.getenv("SCOUT_MONITOR") or "true").strip().lower()
+    in ("1", "true", "yes", "on")
+)
+
 
 # #======================================================================================
 
@@ -411,9 +413,7 @@ SCOUT_NAME = "EVAA"
 
 # JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY", "")
 
-# SCOUT_MONITOR = True
-# SCOUT_KEY = (os.getenv("SCOUT_KEY") or "").strip()
-# SCOUT_NAME = "EVAA"
+# SCOUT_MONITOR / SCOUT_KEY / SCOUT_NAME — see active block above (env only).
 # ALLOWED_HOSTS = ['*']
 # ROOT_URLCONF = "healthcare_chatbot.urls"
 

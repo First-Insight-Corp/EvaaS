@@ -24,6 +24,11 @@ _HARDCODED_VENDOR_FIELD = re.compile(
     r"""|vendorPassword\s*=\s*["'][^"']+["']""",
     re.IGNORECASE,
 )
+# Scout APM agent key must come from env — never a string literal (incl. comments).
+_SCOUT_KEY_LIT = re.compile(
+    r"""SCOUT_KEY\s*=\s*["'][^"']+["']""",
+    re.IGNORECASE,
+)
 
 
 def _active_code(text: str) -> str:
@@ -55,6 +60,15 @@ def _scan_text(rel: str, text: str, *, include_comments: bool = False) -> None:
         print(f"FAIL: {rel} still contains a hardcoded bearer-like token literal")
         FAIL = True
         return
+    if _SCOUT_KEY_LIT.search(body):
+        for line in body.splitlines():
+            if not _SCOUT_KEY_LIT.search(line):
+                continue
+            if "getenv" in line or "os.environ" in line:
+                continue
+            print(f"FAIL: {rel} still hardcodes SCOUT_KEY as a string literal")
+            FAIL = True
+            return
 
 
 for rel in (
@@ -62,6 +76,7 @@ for rel in (
     "chat_bot/Helper/utils_main.py",
     "chat_bot/config.py",
     "chat_bot/DataAccess/AppointmentDA.py",
+    "healthcare_chatbot/settings.py",
     "chat_bot/tests/check_no_hardcoded_vendor_creds.py",
 ):
     path = ROOT / rel
@@ -70,7 +85,12 @@ for rel in (
         FAIL = True
         continue
     text = path.read_text(encoding="utf-8", errors="replace")
-    _scan_text(rel, text, include_comments=rel.endswith("AppointmentDA.py"))
+    # settings.py + AppointmentDA: scan comments too (leaked keys often left commented).
+    _scan_text(
+        rel,
+        text,
+        include_comments=rel.endswith(("AppointmentDA.py", "settings.py")),
+    )
     if rel.endswith("rag_tool.py"):
         for name in (
             "WELCOMEFORM_VENDOR_PASSWORD",
@@ -93,6 +113,13 @@ for rel in (
             ):
                 print(f"FAIL: {rel} sets a non-empty default for {name}")
                 FAIL = True
+    if rel.endswith("settings.py"):
+        if "os.getenv(\"SCOUT_KEY\")" not in text and "os.getenv('SCOUT_KEY')" not in text:
+            print(f"FAIL: {rel} does not load SCOUT_KEY from the environment")
+            FAIL = True
+        if re.search(r'SCOUT_KEY\s*=\s*["\'][^"\']+["\']', text):
+            print(f"FAIL: {rel} still contains a SCOUT_KEY string literal")
+            FAIL = True
 
 nb_path = ROOT / "chat_bot/example_chroma.ipynb"
 if nb_path.exists():
