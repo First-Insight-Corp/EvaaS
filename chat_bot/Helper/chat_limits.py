@@ -116,14 +116,22 @@ def client_ip_from_request(request) -> str:
 
 
 def _rate_limited(key: str, limit: int, window: int) -> bool:
-    """True if this key has already used `limit` slots in the window (then bump)."""
+    """
+    Atomically consume one slot. True if this key is over `limit`.
+
+    get+set races let concurrent guests all see a stale count and exceed the
+    budget (tokens, LLM turns, tagging, handoff, email). add+incr serializes.
+    """
     from django.core.cache import cache
 
-    used = int(cache.get(key) or 0)
-    if used >= limit:
-        return True
-    cache.set(key, used + 1, timeout=window)
-    return False
+    if cache.add(key, 1, timeout=window):
+        return False
+    try:
+        used = int(cache.incr(key))
+    except ValueError:
+        cache.set(key, 1, timeout=window)
+        return False
+    return used > limit
 
 
 def chat_rate_limited(

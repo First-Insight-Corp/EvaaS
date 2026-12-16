@@ -40,6 +40,18 @@ class _Cache:
     def set(self, key, value, timeout=None):
         _cache[key] = int(value)
 
+    def add(self, key, value, timeout=None):
+        if key in _cache:
+            return False
+        _cache[key] = int(value)
+        return True
+
+    def incr(self, key):
+        if key not in _cache:
+            raise ValueError("missing")
+        _cache[key] = int(_cache[key]) + 1
+        return _cache[key]
+
 
 dj_cache.cache = _Cache()  # type: ignore[attr-defined]
 sys.modules["django.core.cache"] = dj_cache
@@ -52,6 +64,12 @@ import chat_bot.Helper.chat_limits as cl
 
 importlib.reload(cl)
 
+# Structural: counter must be atomic (add+incr), not get+set.
+src = (ROOT / "Helper" / "chat_limits.py").read_text(encoding="utf-8", errors="replace")
+fn = src[src.find("def _rate_limited") : src.find("def chat_rate_limited")]
+assert "cache.add(" in fn and "cache.incr(" in fn, "FAIL: _rate_limited must use add+incr"
+assert "cache.get(" not in fn, "FAIL: _rate_limited still uses non-atomic cache.get"
+
 _cache.clear()
 # Same IP, fresh visitor ids each turn — must still trip the IP budget.
 blocked = False
@@ -60,6 +78,34 @@ for i in range(cl.MAX_CHAT_TURNS_PER_IP_PER_MINUTE + 1):
         blocked = True
         break
 assert blocked, "FAIL: chat_rate_limited must cap by client IP across reminted visitors"
+
+# Concurrent bumps must not lose updates (get+set race).
+_cache.clear()
+import threading
+
+errors: list[str] = []
+limit = 20
+
+
+def _hammer() -> None:
+    for _ in range(5):
+        cl._rate_limited("race:key", limit, 60)
+
+
+threads = [threading.Thread(target=_hammer) for _ in range(8)]
+for t in threads:
+    t.start()
+for t in threads:
+    t.join()
+final = int(_cache.get("race:key") or 0)
+if final != 40:
+    errors.append(f"atomic counter expected 40 got {final}")
+# Over-limit calls must still be denied after the budget is spent.
+_cache.clear()
+assert not cl._rate_limited("exact:key", 3, 60)
+assert not cl._rate_limited("exact:key", 3, 60)
+assert not cl._rate_limited("exact:key", 3, 60)
+assert cl._rate_limited("exact:key", 3, 60), "FAIL: 4th call under limit=3 should block"
 
 _cache.clear()
 # Direct IIS / FastCGI: spoofed XFF must not partition IP budgets.
@@ -105,4 +151,7 @@ assert "request=request" in chunk
 anon = views[views.find("class AnonymousTokenView") : views.find("class AnonymousTokenView") + 1200]
 assert "anonymous_token_rate_limited" in anon
 assert "429" in anon
-print("OK: chatbot + anonymous-token IP rate limits in place")
+
+if errors:
+    raise SystemExit("FAIL: " + "; ".join(errors))
+print("OK: chatbot + anonymous-token IP rate limits are atomic")
