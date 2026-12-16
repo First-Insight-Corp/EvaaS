@@ -127,10 +127,40 @@ llm = LLMInterface()
 
 # Per-visitor CB_SaveChat queues. A process-global list let one practice's
 # background flush capture another practice's patient chat (cross-PHI).
+# Caps + TTL: a failed flush must never leave unbounded bodies in worker RAM.
 _chat_buffer_lock = threading.Lock()
 _chat_buffers: dict[str, list] = {}
+_chat_buffer_touched: dict[str, float] = {}
+MAX_CHAT_BUFFER_ITEMS = 32
+MAX_CHAT_BUFFER_MESSAGE_CHARS = 4000
+CHAT_BUFFER_TTL_SECONDS = 120
+MAX_BOT_PATH_CHARS = 512
 is_sent = False
 is_recieved = False
+
+
+def _as_bot_path(value) -> str:
+    """Client path must be a bounded string — JSON arrays/objects crash .split."""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError("path must be a string")
+    if len(value) > MAX_BOT_PATH_CHARS:
+        raise ValueError("path too long")
+    return value
+
+
+def _prune_chat_buffers(now=None) -> None:
+    """Drop idle visitor queues (caller must hold _chat_buffer_lock)."""
+    now = time.time() if now is None else now
+    stale = [
+        sid
+        for sid, ts in _chat_buffer_touched.items()
+        if (now - ts) > CHAT_BUFFER_TTL_SECONDS
+    ]
+    for sid in stale:
+        _chat_buffers.pop(sid, None)
+        _chat_buffer_touched.pop(sid, None)
 
 
 def _enqueue_chat_log_item(session_id: str, item: dict) -> None:
@@ -140,8 +170,21 @@ def _enqueue_chat_log_item(session_id: str, item: dict) -> None:
     item = dict(item)
     item["sessionId"] = sid
     item["moduleName"] = sid
+    msg = item.get("message")
+    if isinstance(msg, str):
+        if len(msg) > MAX_CHAT_BUFFER_MESSAGE_CHARS:
+            item["message"] = msg[:MAX_CHAT_BUFFER_MESSAGE_CHARS]
+    elif msg is not None:
+        item["message"] = str(msg)[:MAX_CHAT_BUFFER_MESSAGE_CHARS]
+    now = time.time()
     with _chat_buffer_lock:
-        _chat_buffers.setdefault(sid, []).append(item)
+        _prune_chat_buffers(now)
+        buf = _chat_buffers.setdefault(sid, [])
+        overflow = len(buf) - MAX_CHAT_BUFFER_ITEMS + 1
+        if overflow > 0:
+            del buf[:overflow]
+        buf.append(item)
+        _chat_buffer_touched[sid] = now
 
 
 def _drain_chat_log_items(session_id: str) -> list:
@@ -150,6 +193,7 @@ def _drain_chat_log_items(session_id: str) -> list:
     if not sid:
         return []
     with _chat_buffer_lock:
+        _chat_buffer_touched.pop(sid, None)
         return _chat_buffers.pop(sid, [])
 
 
@@ -1144,9 +1188,11 @@ def emergency_view(request):
     session_id = get_visitor_id_from_request(request)
     print("Visitor ID from token: emergency_view", session_id) 
     
-    practice = data.get("path",'')
     chat_source = data.get("chat_source",'')
-    path_var = data.get("path",'')
+    try:
+        path_var = _as_bot_path(data.get("path", ""))
+    except ValueError:
+        return JsonResponse({"error": "Invalid path"}, status=400)
     from chat_bot.Helper.verified_patient import (
         bot_id_from_path,
         get_chat_logging_attribution,
@@ -2604,19 +2650,8 @@ def chat_sent(response, sessionid, customer_id, chat_source,phone_number='', inp
 
 def chat_history_api(path_var, token, request, session_id=None):
 
-    # The URL of the API you want to call
-    # url = "https://aiassistant2.eyeclinic.ai:444/Chat" 
-    url = f"{base_url}api/Home/CB_SaveChat"
-
-    p = path_var.split('/')
-    bot_id = p[-1]
-
-    headers = {
-                    "Authorization" : f"Bearer {token}",
-                    "chatbotid" : bot_id
-              }
-
-    # Drain only this visitor's queue — never a process-global shared list.
+    # Drain BEFORE touching path_var. A non-string path used to crash on
+    # .split and leave this visitor's queue in process memory forever.
     sessionIdVar = str(session_id or "").strip()
     data = _drain_chat_log_items(sessionIdVar)
     data = [
@@ -2627,6 +2662,33 @@ def chat_history_api(path_var, token, request, session_id=None):
     if not data:
         api_logger.info("CB_SaveChat skipped: no messages queued session=%s", sessionIdVar or "-")
         return
+
+    try:
+        path_var = _as_bot_path(path_var)
+    except ValueError:
+        api_logger.warning(
+            "CB_SaveChat skipped: invalid path after drain session=%s",
+            sessionIdVar or "-",
+        )
+        return
+    if not path_var:
+        api_logger.warning(
+            "CB_SaveChat skipped: empty path after drain session=%s",
+            sessionIdVar or "-",
+        )
+        return
+
+    # The URL of the API you want to call
+    # url = "https://aiassistant2.eyeclinic.ai:444/Chat" 
+    url = f"{base_url}api/Home/CB_SaveChat"
+
+    p = path_var.split('/')
+    bot_id = p[-1] if p else ""
+
+    headers = {
+                    "Authorization" : f"Bearer {token}",
+                    "chatbotid" : bot_id
+              }
 
     is_Evvas = bool(redis_get(sessionIdVar, f"is_Evvas_{sessionIdVar}", False))
     from chat_bot.Helper.parent_assertion import get_bound_bot_user_guid
