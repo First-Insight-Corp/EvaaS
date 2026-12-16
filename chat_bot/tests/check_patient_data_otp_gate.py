@@ -14,6 +14,7 @@ checks = [
     ("get_patient_appointment_status", "deny_unbound_patient"),
     ("get_optical_order_status_ui", "deny_unbound_patient"),
     ("get_patient_insurrance_details", "deny_unbound_customer"),
+    ("handoff_to_staff", "deny_unbound_handoff_phone"),
 ]
 fail = False
 for fn, needle in checks:

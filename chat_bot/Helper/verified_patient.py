@@ -326,6 +326,36 @@ def deny_unbound_customer(
     return JsonResponse({"error": "Not authorized for this patient."}, status=403)
 
 
+def get_otp_bound_handoff_phone(
+    session_id: str, practice: str, bot_id: Optional[str] = None
+) -> Optional[str]:
+    """
+    Phone digits staff may be contacted about — only the OTP-proved mobile
+    for this visitor+bot. Never trust a client-supplied phoneNumber.
+    """
+    identity = get_verified_identity(session_id)
+    if not identity or not _identity_scoped_to_request(identity, practice, bot_id):
+        return None
+    phone = _norm_phone(identity.get("phone"))
+    return phone or None
+
+
+def deny_unbound_handoff_phone(
+    session_id: str,
+    practice: str,
+    bot_id: Optional[str] = None,
+):
+    """403 unless this JWT visitor holds an OTP-verified phone for this bot."""
+    if get_otp_bound_handoff_phone(session_id, practice, bot_id=bot_id):
+        return None
+    from django.http import JsonResponse
+
+    return JsonResponse(
+        {"error": "OTP-verified phone required for staff handoff."},
+        status=403,
+    )
+
+
 def otp_response_is_success(response_text: str) -> bool:
     text = (response_text or "").strip().strip('"')
     return text == OTP_SUCCESS or OTP_SUCCESS in text

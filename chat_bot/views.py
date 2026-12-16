@@ -4737,40 +4737,61 @@ def handoff_to_staff(request):
         # Parse the incoming JSON request body
         data = json.loads(request.body.decode('utf-8'))
         session_id = get_visitor_id_from_request(request)
-        print("Visitor ID from token: handoff_to_staff", session_id) 
-        
-        raw_phone = data.get('phoneNumber', '')
-        phoneNumber = re.sub(r'\D', '', raw_phone)
         path = data.get('path', '')
+        practice = path.split('/')[-2] if path else ""
+        from chat_bot.Helper.verified_patient import (
+            bot_id_from_path,
+            deny_unbound_handoff_phone,
+            get_otp_bound_handoff_phone,
+        )
+        from chat_bot.Helper.chat_limits import handoff_rate_limited
 
-        # Extract the practice name from the path (e.g., /something/practice_name/...)
-        practice = path.split('/')[2]
+        bot_id = bot_id_from_path(path)
+        # Guest tokens alone must not reach staff with an attacker-chosen number.
+        denied = deny_unbound_handoff_phone(session_id, practice, bot_id=bot_id)
+        if denied:
+            return denied
+        if handoff_rate_limited(session_id, request=request):
+            return JsonResponse(
+                {"error": "Handoff rate limit exceeded. Try again later."},
+                status=429,
+            )
+        # Always hand off the OTP-proved phone — ignore client phoneNumber.
+        phoneNumber = get_otp_bound_handoff_phone(
+            session_id, practice, bot_id=bot_id
+        )
+        if not phoneNumber:
+            return JsonResponse(
+                {"error": "OTP-verified phone required for staff handoff."},
+                status=403,
+            )
 
-        # Get the token using the practice name and request
         token = get_welcomeform_token(practice, request, session_id)
-
-        bot_id = path.split('/')[3]
-        # Set up headers for the API request
         header = {
             'Content-Type': 'application/json',
             'Authorization': f'Bearer {token}',
-             "chatbotId" : bot_id
+            "chatbotId": bot_id,
         }
 
-        # Send the request to the external .NET API
         response = requests.post(
             f"{base_url}api/Home/CB_HandOffPatientsTOStaff",
             params={"phoneNumber": phoneNumber},
             headers=header,
-            json={} 
+            json={},
         )
 
-        # Return the response from the .NET API
         return JsonResponse(response.json(), safe=False)
 
     except Exception as e:
-        print(f"Error occurred in handoff_to_staff: {e}")
-        return JsonResponse({"error": "Something went wrong while fetching contact link."}, status=500)
+        error_logger.error(
+            "Error occurred in handoff_to_staff: %s",
+            type(e).__name__,
+            exc_info=True,
+        )
+        return JsonResponse(
+            {"error": "Something went wrong while requesting staff handoff."},
+            status=500,
+        )
 
 
 

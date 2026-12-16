@@ -18,6 +18,10 @@ MAX_TAG_CONVERSATION_CHARS = 8000
 MAX_TAG_REQUESTS_PER_MINUTE = 6
 MAX_TAG_REQUESTS_PER_IP_PER_MINUTE = 12
 TAG_RATE_WINDOW_SECONDS = 60
+# Staff handoff triggers outbound contact — keep budgets tight even after OTP.
+MAX_HANDOFF_PER_SESSION_PER_HOUR = 3
+MAX_HANDOFF_PER_IP_PER_HOUR = 10
+HANDOFF_RATE_WINDOW_SECONDS = 60 * 60
 
 
 def truncate_chat_input(text: str) -> str:
@@ -128,4 +132,24 @@ def tagging_rate_limited(
         f"tag_rate_ip:{ip}",
         MAX_TAG_REQUESTS_PER_IP_PER_MINUTE,
         TAG_RATE_WINDOW_SECONDS,
+    )
+
+
+def handoff_rate_limited(
+    session_id: str, client_ip: Optional[str] = None, request=None
+) -> bool:
+    """Throttle staff-handoff actions by visitor and client IP."""
+    if request is not None and not client_ip:
+        client_ip = client_ip_from_request(request)
+    if session_id and _rate_limited(
+        f"handoff_rate:{session_id}",
+        MAX_HANDOFF_PER_SESSION_PER_HOUR,
+        HANDOFF_RATE_WINDOW_SECONDS,
+    ):
+        return True
+    ip = (client_ip or "").strip() or "unknown"
+    return _rate_limited(
+        f"handoff_rate_ip:{ip}",
+        MAX_HANDOFF_PER_IP_PER_HOUR,
+        HANDOFF_RATE_WINDOW_SECONDS,
     )
