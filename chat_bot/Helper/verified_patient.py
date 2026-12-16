@@ -498,14 +498,15 @@ MAX_OTP_ATTEMPTS = 5
 # Per (recipient, client_ip) — slows one source without a tiny global lockout.
 MAX_OTP_RECIPIENT_FAILURES = 10
 OTP_RECIPIENT_FAILURE_TTL_SECONDS = 24 * 60 * 60
-# Lifetime budget per recipient+IP (not wiped on success).
+# Rolling per (recipient, IP) budget — short TTL so one IP cannot burn forever,
+# and never a decade-long recipient-only lockout an attacker can impose.
 MAX_OTP_RECIPIENT_FAILURES_LIFETIME = 25
-OTP_RECIPIENT_LIFETIME_TTL_SECONDS = 10 * 365 * 24 * 60 * 60  # ~10y; cache requires TTL
-# Recipient-only budgets (no IP). Required so rotating IPs cannot enumerate a
-# 4-digit code. Far below 10_000; may temporarily block OTP for that recipient
-# if abused — preferable to identity takeover.
+OTP_RECIPIENT_IP_LIFETIME_TTL_SECONDS = 7 * 24 * 60 * 60  # 7 days
+# Back-compat alias (tests / older imports).
+OTP_RECIPIENT_LIFETIME_TTL_SECONDS = OTP_RECIPIENT_IP_LIFETIME_TTL_SECONDS
+# Recipient-only *daily* budget (no IP). Stops rotating-IP enumeration of a
+# short OTP. Caps out for at most one day — never a multi-year contact lockout.
 MAX_OTP_RECIPIENT_FAILURES_GLOBAL = 40
-MAX_OTP_RECIPIENT_FAILURES_GLOBAL_LIFETIME = 80
 MAX_OTP_SENDS = 3
 OTP_SEND_WINDOW_SECONDS = 15 * 60
 # Per-recipient send cap across all IPs/sessions (stops code refill via IP rotation).
@@ -545,10 +546,6 @@ def _otp_recipient_ip_lifetime_key(challenge: dict[str, Any], client_ip: str) ->
 
 def _otp_recipient_global_daily_key(challenge: dict[str, Any]) -> str:
     return f"otp_fail_recipient_daily:{otp_recipient_key(challenge)}"
-
-
-def _otp_recipient_global_lifetime_key(challenge: dict[str, Any]) -> str:
-    return f"otp_fail_recipient_lifetime:{otp_recipient_key(challenge)}"
 
 
 def _otp_send_recipient_global_key(challenge: dict[str, Any]) -> str:
@@ -663,11 +660,7 @@ def _recipient_global_failures_at_cap(challenge: dict[str, Any]) -> bool:
     from django.core.cache import cache
 
     daily = int(cache.get(_otp_recipient_global_daily_key(challenge)) or 0)
-    lifetime = int(cache.get(_otp_recipient_global_lifetime_key(challenge)) or 0)
-    return (
-        daily >= MAX_OTP_RECIPIENT_FAILURES_GLOBAL
-        or lifetime >= MAX_OTP_RECIPIENT_FAILURES_GLOBAL_LIFETIME
-    )
+    return daily >= MAX_OTP_RECIPIENT_FAILURES_GLOBAL
 
 
 def otp_attempts_blocked(
@@ -706,9 +699,9 @@ def reserve_otp_attempt(
     """
     Atomically consume one guess slot before calling CB_ValidateOTP.
 
-    Budgets: per-code, per (recipient, IP), and recipient-only (blocks IP-rotation
-    enumeration of a short OTP). Lifetime recipient counters are never cleared
-    on success. Returns (allowed, live_challenge).
+    Budgets: per-code, per (recipient, IP), and recipient-only daily (blocks
+    IP-rotation enumeration of a short OTP without a multi-year contact lockout).
+    Per-IP rolling counters are not cleared on success. Returns (allowed, live).
     """
     del practice
     if not challenge:
@@ -730,15 +723,11 @@ def reserve_otp_attempt(
     )
     lifetime_count = _bump_counter(
         _otp_recipient_ip_lifetime_key(live, ip),
-        OTP_RECIPIENT_LIFETIME_TTL_SECONDS,
+        OTP_RECIPIENT_IP_LIFETIME_TTL_SECONDS,
     )
     global_daily = _bump_counter(
         _otp_recipient_global_daily_key(live),
         OTP_RECIPIENT_FAILURE_TTL_SECONDS,
-    )
-    global_lifetime = _bump_counter(
-        _otp_recipient_global_lifetime_key(live),
-        OTP_RECIPIENT_LIFETIME_TTL_SECONDS,
     )
     code_count = _bump_counter(
         _otp_code_failure_key(session_id, live),
@@ -753,7 +742,6 @@ def reserve_otp_attempt(
         or daily_count > MAX_OTP_RECIPIENT_FAILURES
         or lifetime_count > MAX_OTP_RECIPIENT_FAILURES_LIFETIME
         or global_daily > MAX_OTP_RECIPIENT_FAILURES_GLOBAL
-        or global_lifetime > MAX_OTP_RECIPIENT_FAILURES_GLOBAL_LIFETIME
     ):
         clear_otp_challenge(session_id)
         return False, None
@@ -797,7 +785,13 @@ def clear_otp_failures(
     client_ip: Optional[str] = None,
     request=None,
 ) -> None:
-    """Clear per-code / daily IP counters — never lifetime or global recipient budgets."""
+    """
+    Clear per-code / daily IP counters after a successful OTP.
+
+    Does not clear per-IP rolling budgets (same attacker IP stays limited).
+    Clears the recipient-global *daily* counter so a successful owner verify
+    recovers from cross-IP abuse within the day — never a decade lockout key.
+    """
     from django.core.cache import cache
 
     if request is not None and not client_ip:
@@ -810,6 +804,11 @@ def clear_otp_failures(
         client_ip=client_ip or "unknown",
     ):
         cache.delete(key)
+    if challenge:
+        try:
+            cache.delete(_otp_recipient_global_daily_key(challenge))
+        except ValueError:
+            pass
 
 
 def otp_send_blocked(
