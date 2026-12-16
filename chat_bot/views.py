@@ -2870,6 +2870,10 @@ def mark_session_complete(request, session_guid, path, ip_address="", geo_locati
         response.raise_for_status()
 
         try:
+            from chat_bot.Helper.verified_patient import clear_verified_identity
+
+            # End-of-chat must drop OTP ownership — guest JWT survives in shared browsers.
+            clear_verified_identity(session_id)
             redis_delete(session_id, f"history_{session_id}")
             redis_delete(session_id, f"step{session_id}")
             redis_delete(session_id, f"step_{session_id}")

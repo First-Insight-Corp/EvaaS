@@ -148,6 +148,13 @@ def main() -> None:
     assert live_reset, (
         "FAIL: reset_chat_session must clear OTP identity for guest JWT visitor"
     )
+    msc = views[
+        views.find("def mark_session_complete") : views.find("def mark_session_complete")
+        + 1200
+    ]
+    assert "clear_verified_identity(session_id)" in msc, (
+        "FAIL: mark_session_complete must clear OTP identity on end-of-chat"
+    )
     assert "VERIFIED_IDENTITY_MAX_AGE_SECONDS" in (
         ROOT / "Helper" / "verified_patient.py"
     ).read_text(encoding="utf-8", errors="replace")
