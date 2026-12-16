@@ -25,6 +25,11 @@ TAG_RATE_WINDOW_SECONDS = 60
 MAX_HANDOFF_PER_SESSION_PER_HOUR = 3
 MAX_HANDOFF_PER_IP_PER_HOUR = 10
 HANDOFF_RATE_WINDOW_SECONDS = 60 * 60
+# Outbound practice email (transcription) — prevent guest spam/phishing volume.
+MAX_TRANSCRIBE_EMAIL_PER_SESSION_PER_HOUR = 3
+MAX_TRANSCRIBE_EMAIL_PER_IP_PER_HOUR = 10
+TRANSCRIBE_EMAIL_RATE_WINDOW_SECONDS = 60 * 60
+MAX_TRANSCRIBE_EMAIL_HTML_CHARS = 20_000
 
 
 def truncate_chat_input(text: str) -> str:
@@ -198,4 +203,24 @@ def handoff_rate_limited(
         f"handoff_rate_ip:{ip}",
         MAX_HANDOFF_PER_IP_PER_HOUR,
         HANDOFF_RATE_WINDOW_SECONDS,
+    )
+
+
+def transcribe_email_rate_limited(
+    session_id: str, client_ip: Optional[str] = None, request=None
+) -> bool:
+    """Throttle outbound transcription emails by visitor and client IP."""
+    if request is not None and not client_ip:
+        client_ip = client_ip_from_request(request)
+    if session_id and _rate_limited(
+        f"transcribe_email_rate:{session_id}",
+        MAX_TRANSCRIBE_EMAIL_PER_SESSION_PER_HOUR,
+        TRANSCRIBE_EMAIL_RATE_WINDOW_SECONDS,
+    ):
+        return True
+    ip = (client_ip or "").strip() or "unknown"
+    return _rate_limited(
+        f"transcribe_email_rate_ip:{ip}",
+        MAX_TRANSCRIBE_EMAIL_PER_IP_PER_HOUR,
+        TRANSCRIBE_EMAIL_RATE_WINDOW_SECONDS,
     )

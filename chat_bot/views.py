@@ -4643,63 +4643,96 @@ def send_email_transcription(request):
         # Attempt to parse the JSON data
         data = json.loads(request.body.decode('utf-8'))
         session_id = get_visitor_id_from_request(request)
-        print("Visitor ID from token: send_email_transcription", session_id) 
-        
-        # Extract values from the parsed data
-        isEmail = data.get('isEmail', '')
-        recipientAddress = data.get('recipientAddress', '')
-        htmlContent = data.get('htmlContent', '')
         path = data.get('path', '')
-        bot_id = path.split('/')[-1]
-        practice = path.split('/')[-2]
+        from chat_bot.Helper.verified_patient import (
+            bot_id_from_path,
+            deny_unbound_email,
+            get_otp_bound_email,
+        )
+        from chat_bot.Helper.chat_limits import (
+            MAX_TRANSCRIBE_EMAIL_HTML_CHARS,
+            transcribe_email_rate_limited,
+        )
+
+        practice = path.split('/')[-2] if path else ""
+        bot_id = bot_id_from_path(path)
+        # Guest tokens must not email arbitrary addresses — OTP-proved email only.
+        denied = deny_unbound_email(session_id, practice, bot_id=bot_id)
+        if denied:
+            return denied
+        if transcribe_email_rate_limited(session_id, request=request):
+            return JsonResponse(
+                {"error": "Email rate limit exceeded. Try again later."},
+                status=429,
+            )
+        recipientAddress = get_otp_bound_email(
+            session_id, practice, bot_id=bot_id
+        )
+        if not recipientAddress:
+            return JsonResponse(
+                {"error": "OTP-verified email required to send transcription."},
+                status=403,
+            )
+
+        htmlContent = str(data.get('htmlContent') or "")
+        if len(htmlContent) > MAX_TRANSCRIBE_EMAIL_HTML_CHARS:
+            return JsonResponse(
+                {"error": "Email content too large."},
+                status=400,
+            )
+        # Strip script/iframe from client HTML to reduce phishing payload abuse
+        # even when sending only to the OTP-proved mailbox.
+        htmlContent = re.sub(
+            r"(?is)<\s*(script|iframe|object|embed)[^>]*>.*?<\s*/\s*\1\s*>",
+            "",
+            htmlContent,
+        )
+        htmlContent = re.sub(
+            r"(?is)<\s*(script|iframe|object|embed)[^>]*/\s*>",
+            "",
+            htmlContent,
+        )
 
         # Fetch practice credentials dynamically
         result = get_vendor_credentials(bot_id)
         vendor_name_to_find = "WelcomeformAPI"
         result = next((item for item in result if isinstance(item, dict) and item.get("vendorName") == vendor_name_to_find), None)
+        if not result:
+            return JsonResponse({"error": "Vendor not found."}, status=400)
         
         url = f"{base_url}CB_SendChatBot_EmailTranscribe"
-        
-        # Get practice name from result
         practice_name = result['accountId']
-        print(f"Practice name here :::::::::::::::::::::::::::::::::::::::::::::::: {practice_name}")
-        
-        # Define query parameters
-        params = {
-            "PracticeName": practice_name
-        }
-        
+        params = {"PracticeName": practice_name}
         body = {
-            "isEmail": isEmail,
+            "isEmail": True,
             "recipientAddress": recipientAddress,
-            "htmlContent": htmlContent
+            "htmlContent": htmlContent,
         }
 
-        # Define headers with Authorization Bearer Token
         bearer_token = get_welcomeform_token(practice, request, session_id)
         headers = {
             "Authorization": f"Bearer {bearer_token}",
-            "Content-Type": "application/json"
+            "Content-Type": "application/json",
         }
 
-        # Make the POST request
         response = requests.post(url, headers=headers, params=params, json=body)
-
-        # Return JSON response
         return JsonResponse(response.json(), safe=False)
     
     except json.JSONDecodeError as e:
-        # Log the error and the request body for debugging
-        error_logger.error(f"JSON Decode Error in send_email_transcription: {e}", exc_info=True)
-        error_logger.error(f"Request body: {request.body.decode('utf-8', errors='replace')}")
-        
-        # Return a meaningful error response
-        return JsonResponse({"error": "Invalid JSON format in request", "details": str(e)}, status=400)
+        error_logger.error(
+            "JSON Decode Error in send_email_transcription: %s",
+            type(e).__name__,
+            exc_info=True,
+        )
+        return JsonResponse({"error": "Invalid JSON format in request"}, status=400)
     
     except Exception as e:
-        # Handle other exceptions
-        error_logger.error(f"Error in send_email_transcription: {e}", exc_info=True)
-        return JsonResponse({"error": "Server error", "details": str(e)}, status=500)
+        error_logger.error(
+            "Error in send_email_transcription: %s",
+            type(e).__name__,
+            exc_info=True,
+        )
+        return JsonResponse({"error": "Server error"}, status=500)
 
 
 
