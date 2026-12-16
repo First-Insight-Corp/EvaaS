@@ -4166,6 +4166,10 @@
                                                        oninput="moveToNext(3)" onkeydown="handleBackspace(event, 3)" />
                                                 <input type="text" maxlength="1" inputmode="numeric" class="form-control otp-input" id="otp4"
                                                        oninput="moveToNext(4)" onkeydown="handleBackspace(event, 4)" />
+                                                <input type="text" maxlength="1" inputmode="numeric" class="form-control otp-input" id="otp5"
+                                                       oninput="moveToNext(5)" onkeydown="handleBackspace(event, 5)" />
+                                                <input type="text" maxlength="1" inputmode="numeric" class="form-control otp-input" id="otp6"
+                                                       oninput="moveToNext(6)" onkeydown="handleBackspace(event, 6)" />
                                             </div>
 
                                             <!-- <div class="text-center mx-auto pr-2 pl-2"> -->
@@ -12166,6 +12170,8 @@ Yes, but there is not guarantee if you get appointment or not.
           $('#otp2').val('');
           $('#otp3').val('');
           $('#otp4').val('');
+          $('#otp5').val('');
+          $('#otp6').val('');
           $('#ddlReasons').val('');
           $('#ddlLocations').val('');
           $('#ddlProviders').val('');
@@ -12194,6 +12200,8 @@ Yes, but there is not guarantee if you get appointment or not.
             'otp2',
             'otp3',
             'otp4',
+            'otp5',
+            'otp6',
             'ddlReasons',
             'ddlLocations',
             'ddlProviders'
@@ -12731,10 +12739,10 @@ Yes, but there is not guarantee if you get appointment or not.
             });
         },
         validateOTPInput() {
-          // Only allow numbers and limit to 4 digits
-          this.OTPValue = this.OTPValue.replace(/[^0-9]/g, '').slice(0, 4);
+          // Only allow numbers and limit to 6 digits
+          this.OTPValue = this.OTPValue.replace(/[^0-9]/g, '').slice(0, 6);
           // Remove input-invalid class if the OTP is valid
-          if (this.OTPValue.length === 4) {
+          if (this.OTPValue.length === 6) {
             //document.getElementById('idtxtotp').classList.remove('input-invalid');
             // $('.idtxtotp[type="text"]').addClass('input-invalid');
             $('.idtxtotp[type="text"]').removeClass('input-invalid');
@@ -12747,18 +12755,20 @@ Yes, but there is not guarantee if you get appointment or not.
           let otp2 = document.getElementById('otp2').value;
           let otp3 = document.getElementById('otp3').value;
           let otp4 = document.getElementById('otp4').value;
+          let otp5 = document.getElementById('otp5').value;
+          let otp6 = document.getElementById('otp6').value;
 
           // Concatenate the values into a single variable
-          let OTPText = otp1 + otp2 + otp3 + otp4;
+          let OTPText = otp1 + otp2 + otp3 + otp4 + otp5 + otp6;
 
           return OTPText;
         },
         validateOTPInput() {
 
-          // Only allow numbers and limit to 4 digits
-          this.OTPValue = this.OTPValue.replace(/[^0-9]/g, '').slice(0, 4);
+          // Only allow numbers and limit to 6 digits
+          this.OTPValue = this.OTPValue.replace(/[^0-9]/g, '').slice(0, 6);
           // Remove input-invalid class if the OTP is valid
-          if (this.OTPValue.length === 4) {
+          if (this.OTPValue.length === 6) {
             //document.getElementById('idtxtotp').classList.remove('input-invalid');
             $('.idtxtotp[type="text"]').removeClass('input-invalid');
           }
@@ -12766,12 +12776,12 @@ Yes, but there is not guarantee if you get appointment or not.
         async validateOTP() {
           // Check if OTP is empty
           this.OTPValue = this.getOTPText();
-          this.OTPValue = this.OTPValue.replace(/[^0-9]/g, '').slice(0, 4);
+          this.OTPValue = this.OTPValue.replace(/[^0-9]/g, '').slice(0, 6);
 
           let isInvalid = false;
 
           // Iterate over all OTP input fields and check if any is empty
-          for (let i = 1; i <= 4; i++) {
+          for (let i = 1; i <= 6; i++) {
             const inputField = document.getElementById(`otp${i}`);
             if (!inputField.value) {
               $(inputField).addClass('input-invalid'); // Add the class to invalid fields
@@ -12782,8 +12792,8 @@ Yes, but there is not guarantee if you get appointment or not.
           }
 
           session_id1 = $('#session_uuid').val();
-          if (!this.OTPValue || this.OTPValue.length !== 4) {
-            showOTPMessage("Please enter a valid 4-digit OTP!", true);
+          if (!this.OTPValue || this.OTPValue.length !== 6) {
+            showOTPMessage("Please enter a valid 6-digit OTP!", true);
             //document.getElementById('idtxtotp').classList.add('input-invalid');
             $('.idtxtotp[type="text"]').addClass('input-invalid');
             return;
@@ -15600,7 +15610,7 @@ window.addEventListener("message", (event) => {
 
       if (otpInput.value) {
         otpInput.classList.remove('input-invalid');
-        if (currentBox < 4) {
+        if (currentBox < 6) {
           document.getElementById(`otp${currentBox + 1}`).focus();
         }
       }
@@ -15632,6 +15642,8 @@ window.addEventListener("message", (event) => {
         document.getElementById("otp2").value,
         document.getElementById("otp3").value,
         document.getElementById("otp4").value,
+        document.getElementById("otp5").value,
+        document.getElementById("otp6").value,
       ].join("");
 
       // Log the OTP or do your validation here

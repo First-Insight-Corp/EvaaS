@@ -28,6 +28,9 @@ from chat_bot.Helper.verified_patient import (
     clear_otp_challenge,
     select_single_otp_channel,
     otp_response_is_success,
+    otp_code_is_well_formed,
+    generate_otp_code,
+    OTP_CODE_DIGITS,
     deny_unbound_patient,
     deny_unbound_customer,
     reserve_otp_attempt,
@@ -407,8 +410,10 @@ def send_otp_api(request, session_id) -> JsonResponse:
         )
     
     # One code → one recipient. Dual-channel send would mark both contacts proved.
+    # Issue a cryptographically random 6-digit code locally so the keyspace
+    # dwarfs renewing guess budgets (empty userOTP lets the vendor use 4 digits).
     payload = {
-        "userOTP": "",
+        "userOTP": generate_otp_code(),
         "sessionId": session_id,
         "botId": bot_id,
         "isSms": is_sms,
@@ -461,6 +466,13 @@ def validate_otp_api(request, session_id) -> JsonResponse:
         return JsonResponse(
             {"error": "OTP challenge is bound to a different practice bot."},
             status=403,
+        )
+    # Reject malformed codes before burning a guess slot (length must match
+    # the keyspace we issue in send_otp_api).
+    if not otp_code_is_well_formed(data.get("otp")):
+        return JsonResponse(
+            {"error": f"OTP must be {OTP_CODE_DIGITS} digits."},
+            status=400,
         )
     # Consume a guess slot atomically BEFORE CB_ValidateOTP so parallel requests
     # cannot all pass a read-only check and then spray guesses. Caps are

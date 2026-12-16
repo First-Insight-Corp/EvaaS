@@ -1,6 +1,7 @@
 """Server-side binding of OTP-verified visitor → practice/contact/patient."""
 from __future__ import annotations
 
+import secrets
 import time
 import uuid
 from typing import Any, Optional
@@ -566,24 +567,31 @@ def otp_response_is_success(response_text: str) -> bool:
 
 
 # Server-side OTP brute-force / send limits (do not rely on client JS).
+# Keyspace must dwarf every guess budget below (4 digits ≈ 10k is too small).
+OTP_CODE_DIGITS = 6
 # Per issued code: hard fail cap, then the challenge is retired (code unusable).
 MAX_OTP_ATTEMPTS = 5
 # Per (recipient, client_ip) — slows one source without a tiny global lockout.
-MAX_OTP_RECIPIENT_FAILURES = 10
+MAX_OTP_RECIPIENT_FAILURES = 8
 OTP_RECIPIENT_FAILURE_TTL_SECONDS = 24 * 60 * 60
 # Rolling per (recipient, IP) budget — short TTL so one IP cannot burn forever,
 # and never a decade-long recipient-only lockout an attacker can impose.
-MAX_OTP_RECIPIENT_FAILURES_LIFETIME = 25
+MAX_OTP_RECIPIENT_FAILURES_LIFETIME = 15
 OTP_RECIPIENT_IP_LIFETIME_TTL_SECONDS = 7 * 24 * 60 * 60  # 7 days
 # Back-compat alias (tests / older imports).
 OTP_RECIPIENT_LIFETIME_TTL_SECONDS = OTP_RECIPIENT_IP_LIFETIME_TTL_SECONDS
 # Recipient-only *daily* budget (no IP). Stops rotating-IP enumeration of a
 # short OTP within one day.
-MAX_OTP_RECIPIENT_FAILURES_GLOBAL = 40
+MAX_OTP_RECIPIENT_FAILURES_GLOBAL = 20
 # Recipient-only *rolling* budget (no IP). Bounds total guesses against one
 # contact over days — not cleared on success, TTL is days (not ~10y).
-MAX_OTP_RECIPIENT_FAILURES_GLOBAL_ROLLING = 80
+MAX_OTP_RECIPIENT_FAILURES_GLOBAL_ROLLING = 40
 OTP_RECIPIENT_GLOBAL_ROLLING_TTL_SECONDS = 7 * 24 * 60 * 60  # 7 days
+# Recipient-only *cumulative* budget (no IP). Does not renew with the 7-day
+# windows and is never cleared on success — stops multi-window enumeration.
+# TTL is months (not a decade) so a burned recipient can eventually recover.
+MAX_OTP_RECIPIENT_FAILURES_CUMULATIVE = 100
+OTP_RECIPIENT_CUMULATIVE_TTL_SECONDS = 180 * 24 * 60 * 60  # 180 days
 MAX_OTP_SENDS = 3
 OTP_SEND_WINDOW_SECONDS = 15 * 60
 # Per-recipient send cap across all IPs/sessions (stops code refill via IP rotation).
@@ -591,6 +599,16 @@ MAX_OTP_SENDS_PER_RECIPIENT = 5
 # Caps not tied to recipient — stop SMS-pumping via rotating destinations / reminted JWTs.
 MAX_OTP_SENDS_PER_SESSION = 5
 MAX_OTP_SENDS_PER_IP = 10
+
+
+def generate_otp_code() -> str:
+    """Cryptographically random numeric OTP for CB_SendOTP userOTP."""
+    return f"{secrets.randbelow(10 ** OTP_CODE_DIGITS):0{OTP_CODE_DIGITS}d}"
+
+
+def otp_code_is_well_formed(otp: Any) -> bool:
+    text = str(otp or "").strip()
+    return text.isdigit() and len(text) == OTP_CODE_DIGITS
 
 
 def otp_recipient_key(challenge: dict[str, Any]) -> str:
@@ -627,6 +645,10 @@ def _otp_recipient_global_daily_key(challenge: dict[str, Any]) -> str:
 
 def _otp_recipient_global_rolling_key(challenge: dict[str, Any]) -> str:
     return f"otp_fail_recipient_rolling:{otp_recipient_key(challenge)}"
+
+
+def _otp_recipient_cumulative_key(challenge: dict[str, Any]) -> str:
+    return f"otp_fail_recipient_cumulative:{otp_recipient_key(challenge)}"
 
 
 def _otp_send_recipient_global_key(challenge: dict[str, Any]) -> str:
@@ -742,9 +764,11 @@ def _recipient_global_failures_at_cap(challenge: dict[str, Any]) -> bool:
 
     daily = int(cache.get(_otp_recipient_global_daily_key(challenge)) or 0)
     rolling = int(cache.get(_otp_recipient_global_rolling_key(challenge)) or 0)
+    cumulative = int(cache.get(_otp_recipient_cumulative_key(challenge)) or 0)
     return (
         daily >= MAX_OTP_RECIPIENT_FAILURES_GLOBAL
         or rolling >= MAX_OTP_RECIPIENT_FAILURES_GLOBAL_ROLLING
+        or cumulative >= MAX_OTP_RECIPIENT_FAILURES_CUMULATIVE
     )
 
 
@@ -784,9 +808,10 @@ def reserve_otp_attempt(
     """
     Atomically consume one guess slot before calling CB_ValidateOTP.
 
-    Budgets: per-code, per (recipient, IP), recipient-only daily, and
-    recipient-only multi-day rolling (bounds slow enumeration across days/IPs).
-    Per-IP and recipient rolling counters are not cleared on success.
+    Budgets: per-code, per (recipient, IP), recipient-only daily,
+    recipient-only multi-day rolling, and recipient-only cumulative
+    (bounds slow enumeration across renewing windows / IPs).
+    Per-IP, recipient rolling, and cumulative counters are not cleared on success.
     """
     del practice
     if not challenge:
@@ -818,6 +843,10 @@ def reserve_otp_attempt(
         _otp_recipient_global_rolling_key(live),
         OTP_RECIPIENT_GLOBAL_ROLLING_TTL_SECONDS,
     )
+    cumulative = _bump_counter(
+        _otp_recipient_cumulative_key(live),
+        OTP_RECIPIENT_CUMULATIVE_TTL_SECONDS,
+    )
     code_count = _bump_counter(
         _otp_code_failure_key(session_id, live),
         OTP_RECIPIENT_FAILURE_TTL_SECONDS,
@@ -832,6 +861,7 @@ def reserve_otp_attempt(
         or lifetime_count > MAX_OTP_RECIPIENT_FAILURES_LIFETIME
         or global_daily > MAX_OTP_RECIPIENT_FAILURES_GLOBAL
         or global_rolling > MAX_OTP_RECIPIENT_FAILURES_GLOBAL_ROLLING
+        or cumulative > MAX_OTP_RECIPIENT_FAILURES_CUMULATIVE
     ):
         clear_otp_challenge(session_id)
         return False, None
@@ -878,10 +908,10 @@ def clear_otp_failures(
     """
     Clear per-code / daily IP counters after a successful OTP.
 
-    Does not clear per-IP rolling or recipient-global multi-day rolling budgets
-    (slow enumeration across days must stay bounded even after a success).
-    Clears the recipient-global *daily* counter so an owner who verifies can
-    recover from same-day cross-IP noise.
+    Does not clear per-IP rolling, recipient-global multi-day rolling, or
+    recipient cumulative budgets (slow / multi-window enumeration must stay
+    bounded even after a success). Clears the recipient-global *daily*
+    counter so an owner who verifies can recover from same-day cross-IP noise.
     """
     from django.core.cache import cache
 
@@ -900,7 +930,7 @@ def clear_otp_failures(
             cache.delete(_otp_recipient_global_daily_key(challenge))
         except ValueError:
             pass
-        # Intentionally leave _otp_recipient_global_rolling_key intact.
+        # Intentionally leave rolling + cumulative recipient keys intact.
 
 
 def otp_send_blocked(

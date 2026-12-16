@@ -76,22 +76,28 @@ sys.modules.setdefault("django", ModuleType("django"))
 from chat_bot.Helper.verified_patient import (  # noqa: E402
     MAX_OTP_ATTEMPTS,
     MAX_OTP_RECIPIENT_FAILURES,
+    MAX_OTP_RECIPIENT_FAILURES_CUMULATIVE,
     MAX_OTP_RECIPIENT_FAILURES_GLOBAL,
     MAX_OTP_RECIPIENT_FAILURES_GLOBAL_ROLLING,
     MAX_OTP_RECIPIENT_FAILURES_LIFETIME,
     MAX_OTP_SENDS,
     MAX_OTP_SENDS_PER_IP,
     MAX_OTP_SENDS_PER_RECIPIENT,
+    OTP_CODE_DIGITS,
+    OTP_RECIPIENT_CUMULATIVE_TTL_SECONDS,
     OTP_RECIPIENT_FAILURE_TTL_SECONDS,
     OTP_RECIPIENT_GLOBAL_ROLLING_TTL_SECONDS,
     OTP_RECIPIENT_IP_LIFETIME_TTL_SECONDS,
     OTP_RECIPIENT_LIFETIME_TTL_SECONDS,
     _otp_attempt_keys,
+    _otp_recipient_cumulative_key,
     _otp_recipient_global_daily_key,
     _otp_recipient_global_rolling_key,
     _otp_recipient_ip_lifetime_key,
     clear_otp_failures,
+    generate_otp_code,
     get_otp_challenge,
+    otp_code_is_well_formed,
     otp_recipient_key,
     otp_send_blocked,
     remember_otp_challenge,
@@ -149,16 +155,25 @@ assert MAX_OTP_RECIPIENT_FAILURES_LIFETIME < 100
 assert MAX_OTP_RECIPIENT_FAILURES_GLOBAL < 100
 assert MAX_OTP_RECIPIENT_FAILURES_GLOBAL_ROLLING < 200
 assert MAX_OTP_RECIPIENT_FAILURES_GLOBAL_ROLLING >= MAX_OTP_RECIPIENT_FAILURES_GLOBAL
+assert MAX_OTP_RECIPIENT_FAILURES_CUMULATIVE >= MAX_OTP_RECIPIENT_FAILURES_GLOBAL_ROLLING
+assert MAX_OTP_RECIPIENT_FAILURES_CUMULATIVE < 10 ** OTP_CODE_DIGITS // 10
 # Multi-day recipient rolling — days, never ~10 years.
 assert OTP_RECIPIENT_IP_LIFETIME_TTL_SECONDS <= 30 * 24 * 60 * 60
 assert OTP_RECIPIENT_GLOBAL_ROLLING_TTL_SECONDS <= 30 * 24 * 60 * 60
 assert OTP_RECIPIENT_GLOBAL_ROLLING_TTL_SECONDS > OTP_RECIPIENT_FAILURE_TTL_SECONDS
 assert OTP_RECIPIENT_LIFETIME_TTL_SECONDS == OTP_RECIPIENT_IP_LIFETIME_TTL_SECONDS
 assert OTP_RECIPIENT_FAILURE_TTL_SECONDS >= 24 * 60 * 60
+# Cumulative is months, not a decade lockout.
+assert OTP_RECIPIENT_CUMULATIVE_TTL_SECONDS > OTP_RECIPIENT_GLOBAL_ROLLING_TTL_SECONDS
+assert OTP_RECIPIENT_CUMULATIVE_TTL_SECONDS <= 365 * 24 * 60 * 60
 assert MAX_OTP_RECIPIENT_FAILURES > MAX_OTP_ATTEMPTS
 assert MAX_OTP_RECIPIENT_FAILURES_LIFETIME > MAX_OTP_RECIPIENT_FAILURES
 assert MAX_OTP_RECIPIENT_FAILURES_GLOBAL >= MAX_OTP_RECIPIENT_FAILURES_LIFETIME
 assert MAX_OTP_SENDS_PER_RECIPIENT >= MAX_OTP_SENDS
+assert OTP_CODE_DIGITS >= 6
+assert otp_code_is_well_formed(generate_otp_code())
+assert not otp_code_is_well_formed("1234")
+assert not otp_code_is_well_formed("1234567")
 # Decade lockout constants must stay gone.
 import chat_bot.Helper.verified_patient as _vp
 
@@ -251,7 +266,7 @@ ok, _ = reserve_otp_attempt(
 )
 assert not ok, "FAIL: recipient-global daily cap missing across IPs"
 
-# clear_otp_failures keeps per-IP + recipient rolling; clears recipient-global daily.
+# clear_otp_failures keeps per-IP + recipient rolling/cumulative; clears daily.
 _store.clear()
 _cache_data.clear()
 remember_otp_challenge(
@@ -269,9 +284,11 @@ for _ in range(3):
 life_key = _otp_recipient_ip_lifetime_key(ch, "198.51.100.4")
 g_daily = _otp_recipient_global_daily_key(ch)
 g_roll = _otp_recipient_global_rolling_key(ch)
+g_cum = _otp_recipient_cumulative_key(ch)
 assert int(_cache_data.get(life_key) or 0) == 3
 assert int(_cache_data.get(g_daily) or 0) == 3
 assert int(_cache_data.get(g_roll) or 0) == 3
+assert int(_cache_data.get(g_cum) or 0) == 3
 clear_otp_failures(sid, "practice", challenge=ch, client_ip="198.51.100.4")
 assert int(_cache_data.get(life_key) or 0) == 3, "FAIL: IP rolling budget wiped on success"
 assert g_daily not in _cache_data or int(_cache_data.get(g_daily) or 0) == 0, (
@@ -279,6 +296,9 @@ assert g_daily not in _cache_data or int(_cache_data.get(g_daily) or 0) == 0, (
 )
 assert int(_cache_data.get(g_roll) or 0) == 3, (
     "FAIL: recipient-global rolling wiped on success (enables slow enumeration)"
+)
+assert int(_cache_data.get(g_cum) or 0) == 3, (
+    "FAIL: recipient cumulative wiped on success (enables multi-window enumeration)"
 )
 
 # Recipient-global rolling blocks after daily would have expired/cleared.
@@ -305,6 +325,34 @@ ok, _ = reserve_otp_attempt(
     "visitor-roll", "practice", challenge=rch, client_ip="203.0.113.77"
 )
 assert not ok, "FAIL: recipient-global rolling cap not enforced across days/IPs"
+
+# Cumulative recipient budget blocks after renewing windows would have reset.
+_store.clear()
+_cache_data.clear()
+pre_c = {
+    "is_email": True,
+    "email": "cumul@example.com",
+    "is_sms": False,
+    "phone": "",
+}
+_c.set(
+    _otp_recipient_cumulative_key(pre_c),
+    MAX_OTP_RECIPIENT_FAILURES_CUMULATIVE,
+)
+remember_otp_challenge(
+    "visitor-cumul",
+    phone="",
+    email="cumul@example.com",
+    is_sms=False,
+    is_email=True,
+    bot_id="bot-1",
+    account_id="acct-1",
+)
+cch = get_otp_challenge("visitor-cumul")
+ok, _ = reserve_otp_attempt(
+    "visitor-cumul", "practice", challenge=cch, client_ip="203.0.113.88"
+)
+assert not ok, "FAIL: recipient cumulative cap not enforced across renewing windows"
 
 # reserve_otp_send must consume budget before CB_SendOTP (no check-then-record race).
 _store.clear()
@@ -361,12 +409,16 @@ assert "reserve_otp_send" in send
 assert "record_otp_send" not in send
 assert "request=request" in send
 assert send.find("reserve_otp_send(") < send.find('f"{base_url}CB_SendOTP"')
+assert "generate_otp_code()" in send
+assert '"userOTP": ""' not in send and "'userOTP': ''" not in send
 
 val_start = src.find("def validate_otp_api")
 val_end = src.find("\ndef ", val_start + 1)
 val = src[val_start : val_end if val_end != -1 else val_start + 5000]
 assert "reserve_otp_attempt" in val
 assert "request=request" in val
+assert "otp_code_is_well_formed" in val
+assert val.find("otp_code_is_well_formed") < val.find("reserve_otp_attempt(")
 assert val.find("reserve_otp_attempt(") < val.find('f"{base_url}CB_ValidateOTP"')
 
 vp = (ROOT / "Helper" / "verified_patient.py").read_text(encoding="utf-8", errors="replace")
@@ -374,15 +426,22 @@ code = "\n".join(line for line in vp.splitlines() if not line.lstrip().startswit
 assert "otp_fail_recipient_ip_lifetime:" in code
 assert "otp_fail_recipient_daily:" in code
 assert "otp_fail_recipient_rolling:" in code
+assert "otp_fail_recipient_cumulative:" in code
 assert "otp_fail_recipient_lifetime:" not in code, (
     "FAIL: decade recipient-global lifetime key must stay removed"
 )
 assert "MAX_OTP_RECIPIENT_FAILURES_GLOBAL_LIFETIME" not in code
 assert "MAX_OTP_RECIPIENT_FAILURES_GLOBAL_ROLLING" in code
+assert "MAX_OTP_RECIPIENT_FAILURES_CUMULATIVE" in code
+assert "OTP_CODE_DIGITS" in code
 assert "10 * 365" not in code and "10*365" not in code
 assert "otp_send_recipient:" in code
 assert "MAX_OTP_RECIPIENT_FAILURES_GLOBAL" in code
 assert "def reserve_otp_send" in code
+assert "def generate_otp_code" in code
 assert "otp_send_ip:" in code
 assert "clear_otp_challenge(session_id)" in code
-print("OK: OTP caps use daily + multi-day recipient budgets (no decade lockout)")
+print(
+    "OK: OTP uses 6-digit keyspace + daily/rolling/cumulative recipient budgets "
+    "(no decade lockout)"
+)
