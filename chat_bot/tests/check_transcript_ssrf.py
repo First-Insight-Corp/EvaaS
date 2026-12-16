@@ -7,8 +7,11 @@ sys.path.insert(0, str(ROOT.parents[0]))
 
 from chat_bot.Helper.url_fetch_limits import (  # noqa: E402
     MAX_DOWNLOAD_SECONDS,
+    _is_blocked_ip,
+    resolve_public_https_target,
     validate_public_https_url,
 )
+import ipaddress
 
 assert validate_public_https_url("http://example.com/a.mp3") is not None
 assert validate_public_https_url("https://127.0.0.1/a.mp3") is not None
@@ -18,6 +21,17 @@ assert validate_public_https_url("https://localhost/a.mp3") is not None
 assert validate_public_https_url("ftp://example.com/a.mp3") is not None
 assert validate_public_https_url("https://user:pass@example.com/a.mp3") is not None
 assert validate_public_https_url("") is not None
+# CGNAT / shared address space must be blocked (missed by some ipaddress flags).
+assert validate_public_https_url("https://100.64.0.1/a.mp3") is not None
+assert _is_blocked_ip(ipaddress.ip_address("100.64.1.50"))
+assert _is_blocked_ip(ipaddress.ip_address("::ffff:127.0.0.1"))
+
+# Literal public IP pins to itself (same parser path as hostname fetches).
+pinned = resolve_public_https_target("https://1.1.1.1/audio.mp3?x=1")
+assert pinned.ip == "1.1.1.1"
+assert pinned.hostname == "1.1.1.1"
+assert pinned.pinned_url.startswith("https://1.1.1.1:443/")
+assert "x=1" in pinned.pinned_url
 
 assert MAX_DOWNLOAD_SECONDS > 0
 limits = (ROOT / "Helper" / "url_fetch_limits.py").read_text(
@@ -32,6 +46,13 @@ assert "cache.add(" in limits and "cache.incr(" in limits
 assert "timeout=(FETCH_CONNECT_TIMEOUT_SECONDS, FETCH_READ_TIMEOUT_SECONDS)" in limits
 assert "decode_content = False" in limits
 assert "response.raw.read" in limits
+assert "resolve_public_https_target" in limits
+assert "_PinnedHTTPSAdapter" in limits
+assert "100.64.0.0/10" in limits
+assert "pinned_url" in limits
+# Must fetch the pinned IP URL, not re-resolve the caller-supplied hostname.
+assert "target.pinned_url" in limits
+assert "requests.get(" not in limits.replace("session.get(", "")
 
 src = (ROOT / "transcribe" / "transcribe.py").read_text(
     encoding="utf-8", errors="replace"
