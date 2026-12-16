@@ -257,6 +257,31 @@ assert scrubbed_evil is not None
 assert elapsed < 0.5, f"FAIL: DOB prose redact took {elapsed:.2f}s (ReDoS?)"
 print(f"OK: DOB whitespace ReDoS probe finished in {elapsed:.3f}s")
 
+# EMAIL / JWT must use bounded segments (no unbounded + \b ReDoS).
+assert r"[A-Za-z0-9._%+-]+@" not in src
+assert r"[A-Za-z0-9_-]{10,}\." not in src
+assert "(?<![A-Za-z0-9._%+-])" in src
+assert "(?<![A-Za-z0-9_-])" in src
+
+# Near-email / near-JWT blobs that used to scan O(n²) under unbounded \b patterns.
+evil_email = ("." * 20000) + "@" + ("." * 20000)
+t0 = time.perf_counter()
+scrubbed_email = redact_audit_body(evil_email)
+elapsed_email = time.perf_counter() - t0
+assert scrubbed_email is not None
+assert elapsed_email < 0.5, f"FAIL: email redact took {elapsed_email:.2f}s (ReDoS?)"
+
+evil_jwt = "eyJ" + ("a-" * 10000)
+t0 = time.perf_counter()
+scrubbed_jwt = redact_audit_body(evil_jwt)
+elapsed_jwt = time.perf_counter() - t0
+assert scrubbed_jwt is not None
+assert elapsed_jwt < 0.5, f"FAIL: JWT redact took {elapsed_jwt:.2f}s (ReDoS?)"
+print(
+    f"OK: email/JWT ReDoS probes finished in "
+    f"{elapsed_email:.3f}s / {elapsed_jwt:.3f}s"
+)
+
 mw = (ROOT / "middleware.py").read_text(encoding="utf-8", errors="replace")
 assert "redact_audit_body" in mw
 assert "request.body.decode" in mw

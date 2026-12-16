@@ -212,8 +212,12 @@ _SENSITIVE_KEY_FRAGMENTS = (
 )
 
 # JWT / long bearer-like literals in free text.
+# Bound each segment; do not use \b with classes that mix word/non-word
+# chars (unbounded + \b is quadratic on attacker-controlled strings).
 _JWT_RE = re.compile(
-    r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"
+    r"(?<![A-Za-z0-9_-])"
+    r"eyJ[A-Za-z0-9_-]{8,2048}\.[A-Za-z0-9_-]{8,2048}\.[A-Za-z0-9_-]{8,2048}"
+    r"(?![A-Za-z0-9_-])"
 )
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*")
 # Separators must not use adjacent \s*…\s* (ReDoS on long whitespace runs).
@@ -226,8 +230,13 @@ _ASSIGN_SECRET_RE = re.compile(
     r'Reason|ApptDate|ApptTime|appointment)"?' + _SEP_ASSIGN + r")"
     r'("([^"\\]|\\.)*"|\'([^\'\\]|\\.)*\'|[^\s,;\n]+)'
 )
+# Same ReDoS pattern as JWT: bound segments; lookarounds instead of \b.
 _EMAIL_RE = re.compile(
-    r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
+    r"(?<![A-Za-z0-9._%+-])"
+    r"[A-Za-z0-9._%+-]{1,64}@"
+    r"[A-Za-z0-9.-]{1,253}\."
+    r"[A-Za-z]{2,24}"
+    r"(?![A-Za-z0-9._%+-])"
 )
 _PHONE_RE = re.compile(
     r"\b(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b"
