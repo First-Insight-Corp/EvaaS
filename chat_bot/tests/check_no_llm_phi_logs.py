@@ -42,8 +42,26 @@ for needle in (
     'print("message", message)',
     "print(chatbot_settings_obj)",
     'print("chatbot_view here',
+    "System_prompt ::::::::::::::::::::",
+    "Symptoms List is here",
+    "EmergencyResponse Here :::",
+    "Exception from chat history API call",
+    "Accessing tokens here in chatbot_view",
+    'print("feedback",feedback)',
+    'print("feedback", feedback)',
+    "print(\"response :::::::::::::::::: \"",
+    "print(e)",
+    "Error at 2093",
+    "Error is here ::",
+    "history api calling :error is these",
 ):
     assert needle not in active_views, f"FAIL: views.py still prints PHI via {needle!r}"
+
+# process_intent / final token paths must not error_log as if failures.
+assert "Accessing tokens here in chatbot_view" not in active_views
+pi = views[views.find("def process_intent") : views.find("def process_intent") + 2500]
+assert "print(f'Error in {intent_key}" not in pi
+assert "error is these" not in pi
 
 print("OK: LLM paths no longer log raw model I/O / UserInfo to error logs")
 

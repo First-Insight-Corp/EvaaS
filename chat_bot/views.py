@@ -536,11 +536,7 @@ def get_information(user_message, request, session_id, path):
         
         
         symptoms.append(emergencyTriage)
-        print(f"Symptoms List is here :::::: {symptoms}")
-
-        print("Supported features ::::::::::::::::::::::::::::::::::: ", api_data)
-        print("EmergencyResponse Here ::::::::::::::::::::::::::::::::::: ", emergency_responses)
-        
+        # Do not print symptoms / emergency_responses / supportedFeatures — land in C:\logs.
 
         # Mapping for replacements
         replacement_map = {
@@ -577,13 +573,8 @@ def get_information(user_message, request, session_id, path):
         # Add the default intents
         default_list = filtered_list + ["emergency", "unrelated task", "only question answer without task", "taking_confirmation", "hand_off_to_human"]
         tasks_to_perform = filtered_list + ["emergency", "only question answer without task", "taking_confirmation", "hand_off_to_human"]
-        print("Filtered data ::: ", filtered_list)
-        print("Filtered data ::: ", tasks_to_perform)        
 
-
-        
         if "book appointment" in tasks_to_perform:
-            print(f"FIrst prompt in use>>>>>>>>>>>>>>>")
             system_prompt = f"""
                 You are EVAA, an AI assistant for an eye care clinic. Your primary function is to assist patients and potential customers with various tasks related to eye care services. Here's the essential context for your role:
 
@@ -685,8 +676,7 @@ def get_information(user_message, request, session_id, path):
 
                 Remember to always provide accurate and helpful information based on the resources available to you and the context of the conversation.
                     """  
-        else:   
-            print(f"Second prompt in use>>>>>>>>>>>>>>>")         
+        else:
             system_prompt = f"""
                 You are EVAA, an AI assistant for an eye care clinic. Your primary function is to assist patients and potential customers with various tasks related to eye care services. Here's the essential context for your role:
 
@@ -1018,7 +1008,6 @@ def get_information(user_message, request, session_id, path):
     )
     try:
         if is_evaa:
-            print(f"EVAA is +++++++++++++++ trueeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")
             resp , resp1, token_values = llm.get_response(messages, request ,context, session_id)
             response = json.loads(resp.content)
 
@@ -1028,7 +1017,6 @@ def get_information(user_message, request, session_id, path):
             # update_chat_history(request, session_id, "assistant", resp.content)
             update_chat_history(request, session_id, "assistant", e)
         else:
-            print(f"EVAA is +++++++++++++++ falseeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")
             context.append({"role": "user", "content": user_message})
             resp , resp1, token_values = llm.temp_get_response_for_now_for_evaas( request ,context, session_id )
             response = resp
@@ -1431,7 +1419,7 @@ def home_practice(request, env, base, id):
             chatSource = chatbot_settings_obj['chatSource']
 
 
-            print("System_prompt :::::::::::::::::::: ", system_prompt)
+            # Do not print system_prompt / sessionMessagesList — restored chat + prompts hit C:\logs.
 
             sessionMessagesList = chatbot_settings_obj['sessionMessagesList']
             issessionMessagesPresent = chatbot_settings_obj['issessionMessagesPresent']
@@ -1464,9 +1452,6 @@ def home_practice(request, env, base, id):
                 json_str = json.dumps(sessionMessagesList)  # Converts Python objects to a JSON formatted string
             else:
                 json_str = None
-            # print("System prompt ::::::::::::::::::::::::::::::::::: ", system_prompt)
-            # print("EmergencyResponse Here ::::::::::::::::::::::::::::::::::: ", EmergencyResponse)
-            # print("Supported features ::::::::::::::::::::::::::::::::::: ", supportedFeatures)
             is_evaa = chatbot_settings_obj['isEvaa']
 
             if id == "hr4s":
@@ -2614,7 +2599,8 @@ def chat_history_api(path_var , token,request):
             print("===================================================================================CB_SaveChat is working!!!!")
         print("===================================================================================CB_SaveChat is working!!!!")
     except Exception as e:
-        print(f"Exception from chat history API call ::: {e}")
+        # Do not print exception text — CB_SaveChat body holds chat/PHI.
+        api_logger.error("CB_SaveChat request failed: %s", type(e).__name__)
         return
 
     if response is None:
@@ -2959,11 +2945,11 @@ def chatbot_view(request):
             load_calendar = data.get("load_calendar",'')
             chat_source = data.get("chat_source",'')
         except Exception as e:
-            error_logger.error(f"An error occurred: 2 {e}", exc_info=True)
-            print(f'Chatbot View slot 1 : {e}')
+            error_logger.error(
+                "Chatbot View slot 1: %s", type(e).__name__, exc_info=True
+            )
         
         practice = path_var
-        print("token resolved server-side")
 
         # Chat logging attribution: never trust request customer_id / phone_number.
         from chat_bot.Helper.verified_patient import (
@@ -3063,11 +3049,17 @@ def chatbot_view(request):
                 history_thread2.start()
                 api_event.clear()
 
-                print(f"Good to go with threaded approach.")
-            
             except Exception as e:
-                print(f'Error is here :: {e}')
-                return JsonResponse({"response": f"Error calling history API: {e}"})
+                # Do not print/return exception text — may embed user_input chat PHI.
+                error_logger.error(
+                    "chatbot_view history_call failed: %s",
+                    type(e).__name__,
+                    exc_info=True,
+                )
+                return JsonResponse(
+                    {"response": "Error calling history API"},
+                    status=500,
+                )
 
             log_event(path, "Inside 7 : chatbot_view - chat history api", 2281, session_id)
 
@@ -3142,7 +3134,6 @@ def chatbot_view(request):
             
             isEvaa = redis_get(session_id, f"is_evaa_{session_id}")
             if isEvaa:
-                print("EVAA is true here ::::::::::::::::::::::::::::::::::::")
                 response = json.loads(response)
                 # Do not print UserInfo / answer — PHI in C:\logs copies.
                 intent = response["UserIntent"][0]
@@ -3150,7 +3141,6 @@ def chatbot_view(request):
                 answer = response["answer"]
                 
             else:
-                print("EVAA is false here ::::::::::::::::::::::::::::::::::::")
                 intent = "none"
                 answer = response if response is not None else answer
 
@@ -3215,8 +3205,12 @@ def chatbot_view(request):
                 log_event(path, "User profile created", 2512, session_id)
 
         except Exception as e:
-            error_logger.error(f"An error occurred: 5 {e}", exc_info=True)
-            print(e)
+            # Never print/log exception text here — may embed UserInfo / demographics.
+            error_logger.error(
+                "UserProfile normalize/update failed: %s",
+                type(e).__name__,
+                exc_info=True,
+            )
 
         try:
             user_data = UserProfile.objects.filter(session_id=session_id).values(
@@ -3229,8 +3223,9 @@ def chatbot_view(request):
 # --------------------------------------------------------------------------------------------------------------------------------------------
 # --------------------------------------------------------------------------------------------------------------------------------------------
         except Exception as e:
-            error_logger.error(f"Error at 2093: {e}", exc_info=True)
-            print(f"Error at 2093:{e}")
+            error_logger.error(
+                "UserProfile read failed: %s", type(e).__name__, exc_info=True
+            )
         try:
 
             # intent = request.session[f'intent_{session_id}']
@@ -3238,27 +3233,28 @@ def chatbot_view(request):
 
             if user_data:
                 user_data['intent'] = intent
-            print(f"Intent here :::::-------------------------------------------------------------------------->>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>> {intent}")
-            print(f"Intent here :::::-------------------------------------------------------------------------->>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>> {intent}")
-            print(f"Intent here :::::-------------------------------------------------------------------------->>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>> {intent}")
         except Exception as e:
-            print(f'Intent Error ::: {e}')
-            error_logger.error(f"An error occurred: 6 {e}", exc_info=True)
-        
-        error_logger.error(f"before book appointment in intent : {intent} and load calendar : {load_calendar}", exc_info=True)
+            error_logger.error(
+                "Intent attach failed: %s", type(e).__name__, exc_info=True
+            )
 
         try:
             tokens_count = redis_get(session_id, f"token_values_{session_id}") or {}
-            print(f"Redis Tokens count in chatbot_view ::::::::::::::::::::::::::::::::::: {tokens_count}")
 
             input_token = tokens_count.get("input_tokens", input_token)
             output_token = tokens_count.get("output_tokens", output_token)
-            error_logger.error(
-                f"Accessing tokens here in chatbot_view in last ::: {input_token}, {output_token}",
-                exc_info=True,
+            error_logger.info(
+                "chatbot_view tokens session=%s in=%s out=%s",
+                session_id,
+                input_token,
+                output_token,
             )
         except Exception as e:
-            error_logger.error(f"Error in chatbot_view while getting token vallues 1111 ::: {e}", exc_info=True)
+            error_logger.error(
+                "chatbot_view token read failed: %s",
+                type(e).__name__,
+                exc_info=True,
+            )
 
         intent = intent or "none"
 
@@ -3357,10 +3353,18 @@ def chatbot_view(request):
             
             input_token = tokens_count['input_tokens']
             output_token = tokens_count['output_tokens']
-            error_logger.error(f"Accessing tokens here in chatbot_view in last ::: {input_token}, {output_token}", exc_info=True)
-            # print(f"Token In last here :::::::::::::::::::::::::::::::: {input_token}, {output_token}")
+            error_logger.info(
+                "chatbot_view final tokens session=%s in=%s out=%s",
+                session_id,
+                input_token,
+                output_token,
+            )
         except Exception as e:
-            error_logger.error(f"Error in chatbot_view while getting token vallues ::: {e}", exc_info=True)
+            error_logger.error(
+                "chatbot_view final token read failed: %s",
+                type(e).__name__,
+                exc_info=True,
+            )
             
 
         if response=='Agent stopped due to iteration limit or time limit.':
@@ -3425,7 +3429,7 @@ def chatbot_view(request):
 
 def process_intent(intent_key, custom_message, session_id, user_data, request, answer, customer_id, chat_source, phone_number,
                    input_token, output_token, path_var, token, special_flag=None, is_emergency=False, with_tokens=True):
-    error_logger.error(f"{intent_key} in intent", exc_info=True)
+    # Do not error_log intent/answer/user_data — demographics and chat text (PHI).
     user_data['customMessage'] = custom_message
     user_data['control_msg'] = "one of 5"
     user_data['answer'] = answer
@@ -3436,7 +3440,13 @@ def process_intent(intent_key, custom_message, session_id, user_data, request, a
         user_data[special_flag] = True
 
     try:
-        error_logger.error(f"Accessing tokens here in chatbot_view in last in {intent_key}::: {input_token}, {output_token}", exc_info=True)
+        error_logger.info(
+            "process_intent tokens session=%s intent=%s in=%s out=%s",
+            session_id,
+            intent_key,
+            input_token,
+            output_token,
+        )
         
         if intent_key == 'emergency':
             locationName = ''
@@ -3453,8 +3463,16 @@ def process_intent(intent_key, custom_message, session_id, user_data, request, a
         api_event.clear()
 
     except Exception as e:
-        print(f'Error in {intent_key} processing :: {e}')
-        return JsonResponse({"response": f"history api calling :error is these {e}"})
+        error_logger.error(
+            "process_intent chat_sent/history failed intent=%s: %s",
+            intent_key,
+            type(e).__name__,
+            exc_info=True,
+        )
+        return JsonResponse(
+            {"response": "history api calling failed"},
+            status=500,
+        )
 
     response = json.dumps(user_data)
     return JsonResponse({"response": response})
@@ -3590,23 +3608,16 @@ def get_optical_order_status_ui(request):
 @permission_classes([IsAuthenticated])
 def save_user_ratings(request):
 
-    print('Inside save_user_ratings function')
     logger.info('Inside save_user_ratings function')
     if request.method == "POST":
         
         session_id = get_visitor_id_from_request(request)
-        print("Visitor ID from token: save_user_ratings", session_id)
         data = json.loads(request.body.decode('utf-8'))
     
         feedback = data.get('feedback','')
         chat_source = data.get('chat_source','')
         path = data.get('path', '')
-
-        print("&"*50)
-        print("sessionId",session_id)
-        print("feedback",feedback)
-        print("path",path)
-        print("chat_source",chat_source)
+        # Do not print feedback / session / path — free-text feedback is PHI-adjacent.
 
         practice = path.split('/')[-2]
         from chat_bot.Helper.verified_patient import (
@@ -3622,8 +3633,6 @@ def save_user_ratings(request):
         token=get_welcomeform_token(practice, request, session_id)
         practice_token = get_practice_token(session_id, practice, request)
 
-        print("&"*50)
-    
         headers = {
         'Content-Type': 'application/json',
         'Authorization': f'bearer {token}',
@@ -3637,20 +3646,18 @@ def save_user_ratings(request):
 
         save_user_ratings_url = f"{base_url}api/Home/CB_SaveUserRatings_Evaas"
         try:
-            print("Calling API at 2651")
             ratings_response = requests.post(save_user_ratings_url, json=json_data, headers=headers)
-            print("response from save_use_ratings :", ratings_response.status_code)
             ratings_response.raise_for_status()
         except requests.exceptions.RequestException as e:
-            print(ratings_response.status_code)
-            print(f"An error occurred at save_user_ratings: {e}")
-            error_logger.error(f"Error in save user ratings  ::: {e}", exc_info=True)
-            return JsonResponse({"response": f"Error in save user ratings  {e}"})
+            error_logger.error(
+                "save_user_ratings failed: %s", type(e).__name__, exc_info=True
+            )
+            return JsonResponse({"response": "Error in save user ratings"}, status=500)
         if ratings_response.status_code != 200:
             return JsonResponse({"response": f"Failed to get response. Status code: {ratings_response.status_code}"})
         try:
             response = ratings_response.text
-            print("response :::::::::::::::::: ",response)
+            # Do not print ratings API body.
 
         except ValueError:
             return "Failed to parse locations response as JSON."
@@ -3666,7 +3673,7 @@ def save_user_ratings(request):
         return JsonResponse({"response": response})
         # return response
     else:
-        print("Code break at Save user sratings functionnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn")
+        return JsonResponse({"response": "Method not allowed"}, status=405)
     
 
 # @csrf_protect
@@ -3674,11 +3681,9 @@ def save_user_ratings(request):
 @permission_classes([IsAuthenticated])
 def save_bot_chats(request):
     global CachedLocation
-    print('Inside save_bot_chats')
     logger.info('Inside save_bot_chats function')
     if request.method == "POST":
         session_id = get_visitor_id_from_request(request)
-        print("Visitor ID from token: save_bot_chats", session_id) 
         
         data = json.loads(request.body.decode('utf-8'))
 
@@ -3725,12 +3730,10 @@ def save_bot_chats(request):
 @permission_classes([IsAuthenticated])
 def save_user_chats(request):
     global CachedLocation
-    print('Inside save_user_chats')
     logger.info('Inside save_user_chats function')
     if request.method == "POST":
         
         session_id = get_visitor_id_from_request(request)
-        print("Visitor ID from token: save_user_chats", session_id)
         data = json.loads(request.body.decode('utf-8'))
 
         chat_source = data.get('chat_source','')
