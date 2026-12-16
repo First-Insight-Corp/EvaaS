@@ -334,9 +334,14 @@ def otp_response_is_success(response_text: str) -> bool:
 # Server-side OTP brute-force / send limits (do not rely on client JS).
 # Per issued code: hard fail cap, then the challenge is retired (code unusable).
 MAX_OTP_ATTEMPTS = 5
-# Per recipient: cumulative failures that do not refill every 15 minutes.
-MAX_OTP_RECIPIENT_FAILURES = 15
+# Rolling 24h soft budget (UX). Not sufficient alone for a 4-digit OTP space.
+MAX_OTP_RECIPIENT_FAILURES = 10
 OTP_RECIPIENT_FAILURE_TTL_SECONDS = 24 * 60 * 60
+# Hard lifetime budget per recipient: must NOT refill daily and must NOT be wiped
+# by a successful validation (victim OTP use would otherwise reset attackers).
+# 4-digit OTPs have only 10_000 values — keep lifetime guesses far below that.
+MAX_OTP_RECIPIENT_FAILURES_LIFETIME = 25
+OTP_RECIPIENT_LIFETIME_TTL_SECONDS = 10 * 365 * 24 * 60 * 60  # ~10y; cache requires TTL
 MAX_OTP_SENDS = 3
 OTP_SEND_WINDOW_SECONDS = 15 * 60
 
@@ -351,7 +356,11 @@ def otp_recipient_key(challenge: dict[str, Any]) -> str:
 
 
 def _otp_recipient_failure_key(challenge: dict[str, Any]) -> str:
-    return f"otp_fail_recipient_total:{otp_recipient_key(challenge)}"
+    return f"otp_fail_recipient_daily:{otp_recipient_key(challenge)}"
+
+
+def _otp_recipient_lifetime_failure_key(challenge: dict[str, Any]) -> str:
+    return f"otp_fail_recipient_lifetime:{otp_recipient_key(challenge)}"
 
 
 def _otp_code_failure_key(session_id: str, challenge: dict[str, Any]) -> str:
@@ -372,6 +381,7 @@ def _otp_attempt_keys(
     del data
     if not challenge:
         raise ValueError("OTP attempt keys require the send challenge")
+    # Lifetime key intentionally omitted — clear_otp_failures must not wipe it.
     return (
         _otp_recipient_failure_key(challenge),
         _otp_code_failure_key(session_id, challenge),
@@ -411,8 +421,12 @@ def _challenge_fail_count(challenge: Optional[dict[str, Any]]) -> int:
 def _recipient_failures_at_cap(challenge: dict[str, Any]) -> bool:
     from django.core.cache import cache
 
-    key = _otp_recipient_failure_key(challenge)
-    return int(cache.get(key) or 0) >= MAX_OTP_RECIPIENT_FAILURES
+    daily = int(cache.get(_otp_recipient_failure_key(challenge)) or 0)
+    lifetime = int(cache.get(_otp_recipient_lifetime_failure_key(challenge)) or 0)
+    return (
+        daily >= MAX_OTP_RECIPIENT_FAILURES
+        or lifetime >= MAX_OTP_RECIPIENT_FAILURES_LIFETIME
+    )
 
 
 def otp_attempts_blocked(
@@ -457,9 +471,13 @@ def reserve_otp_attempt(
         # Stale snapshot — do not validate against a replaced/retired code.
         return False, None
 
-    recipient_count = _bump_counter(
+    daily_count = _bump_counter(
         _otp_recipient_failure_key(live),
         OTP_RECIPIENT_FAILURE_TTL_SECONDS,
+    )
+    lifetime_count = _bump_counter(
+        _otp_recipient_lifetime_failure_key(live),
+        OTP_RECIPIENT_LIFETIME_TTL_SECONDS,
     )
     code_count = _bump_counter(
         _otp_code_failure_key(session_id, live),
@@ -469,7 +487,11 @@ def reserve_otp_attempt(
     challenge["fail_count"] = code_count
     redis_set(session_id, OTP_CHALLENGE_KEY, live)
 
-    if code_count > MAX_OTP_ATTEMPTS or recipient_count > MAX_OTP_RECIPIENT_FAILURES:
+    if (
+        code_count > MAX_OTP_ATTEMPTS
+        or daily_count > MAX_OTP_RECIPIENT_FAILURES
+        or lifetime_count > MAX_OTP_RECIPIENT_FAILURES_LIFETIME
+    ):
         clear_otp_challenge(session_id)
         return False, None
     return True, live
@@ -502,6 +524,7 @@ def clear_otp_failures(
     *,
     challenge: Optional[dict[str, Any]] = None,
 ) -> None:
+    """Clear per-code / daily counters only — never the lifetime recipient budget."""
     from django.core.cache import cache
 
     for key in _otp_attempt_keys(session_id, practice, challenge=challenge, data=data):
