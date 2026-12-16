@@ -598,10 +598,21 @@ system_message_prompt = SystemMessagePromptTemplate.from_template(system_prompt)
 #     }
 # )
 
+from chat_bot.Helper.chat_limits import (
+    MAX_AGENT_LLM_TIMEOUT_SECONDS,
+    MAX_AGENT_OUTPUT_TOKENS,
+)
+
 llm = ChatOpenAI(
     model="gpt-4o",
     temperature=0.1,
     openai_api_key=OPENAI_API_KEY,
+    # Cap completion size and per-call wait — guests must not steer unbounded paid work.
+    max_tokens=MAX_AGENT_OUTPUT_TOKENS,
+    timeout=MAX_AGENT_LLM_TIMEOUT_SECONDS,
+    max_retries=1,
+    # One tool at a time; parallel RAG fan-out multiplies Pinecone + backend cost.
+    model_kwargs={"parallel_tool_calls": False},
     # Default TLS verification (do not set verify=False — that exposes API keys and PHI to MITM).
 )
 

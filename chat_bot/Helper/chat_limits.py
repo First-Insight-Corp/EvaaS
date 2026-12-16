@@ -34,6 +34,13 @@ MAX_TRANSCRIBE_EMAIL_HTML_CHARS = 20_000
 MAX_CREATE_CUSTOMER_PER_SESSION_PER_HOUR = 5
 MAX_CREATE_CUSTOMER_PER_IP_PER_HOUR = 15
 CREATE_CUSTOMER_RATE_WINDOW_SECONDS = 60 * 60
+# ReAct agent (temp_get_response_for_now_for_evaas) — guest can steer gpt-4o + Pinecone.
+# LangGraph recursion counts model and tool nodes; 6 ≈ a few tool rounds, not dozens.
+MAX_AGENT_RECURSION_LIMIT = 6
+MAX_AGENT_OUTPUT_TOKENS = 1024
+MAX_AGENT_LLM_TIMEOUT_SECONDS = 25.0
+MAX_AGENT_WALL_SECONDS = 45.0
+MAX_RAG_TOOL_CALLS_PER_TURN = 2
 
 
 def truncate_chat_input(text: str) -> str:

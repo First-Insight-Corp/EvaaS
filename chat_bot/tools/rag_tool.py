@@ -1,14 +1,27 @@
 import os
 import contextvars
+import time
 from pinecone import Pinecone
 from langchain_core.tools import tool
 from chat_bot.config import PINECONE_API_KEY, PINECONE_INDEX_NAME, base_url
 import requests
 from typing import Any, List, Optional
 
+from chat_bot.Helper.chat_limits import MAX_RAG_TOOL_CALLS_PER_TURN
+
 # Per-request retrieval metadata for UI — never a process-wide global (cross-tenant leak).
 _last_rag_metadata: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar(
     "last_rag_metadata", default=None
+)
+# Per-turn budgets for ReAct → rag_retrieval_tool (guest-steerable cost).
+_rag_calls_this_turn: contextvars.ContextVar[int] = contextvars.ContextVar(
+    "rag_calls_this_turn", default=0
+)
+_agent_deadline_monotonic: contextvars.ContextVar[Optional[float]] = contextvars.ContextVar(
+    "agent_deadline_monotonic", default=None
+)
+_hidden_resources_this_turn: contextvars.ContextVar[Optional[List]] = contextvars.ContextVar(
+    "hidden_resources_this_turn", default=None
 )
 
 
@@ -29,6 +42,38 @@ def take_last_rag_metadata() -> Optional[dict]:
     meta = _last_rag_metadata.get()
     _last_rag_metadata.set(None)
     return meta
+
+
+def begin_agent_turn(*, wall_seconds: float, max_rag_calls: int = MAX_RAG_TOOL_CALLS_PER_TURN) -> None:
+    """Reset per-HTTP-request budgets before agent_executor.invoke."""
+    _rag_calls_this_turn.set(0)
+    _hidden_resources_this_turn.set(None)
+    try:
+        seconds = float(wall_seconds)
+    except (TypeError, ValueError):
+        seconds = 45.0
+    _agent_deadline_monotonic.set(time.monotonic() + max(1.0, seconds))
+    # max_rag_calls kept as module default; value is read from chat_limits at check time.
+    _ = max_rag_calls
+
+
+def end_agent_turn() -> None:
+    _rag_calls_this_turn.set(0)
+    _agent_deadline_monotonic.set(None)
+    _hidden_resources_this_turn.set(None)
+
+
+def _agent_turn_exhausted() -> Optional[str]:
+    deadline = _agent_deadline_monotonic.get()
+    if deadline is not None and time.monotonic() >= deadline:
+        return "Retrieval skipped: turn time budget exhausted."
+    used = int(_rag_calls_this_turn.get() or 0)
+    if used >= MAX_RAG_TOOL_CALLS_PER_TURN:
+        return (
+            "Retrieval limit reached for this turn. "
+            "Answer from context already retrieved, or say you need a follow-up."
+        )
+    return None
 
 
 pinecone = Pinecone(api_key=PINECONE_API_KEY)
@@ -103,23 +148,31 @@ def authenticate() -> str:
 
 def Get_Hidden_Resource_List() -> List:
     """Return list of resource UIDs that should hide reference links in the UI."""
+    cached = _hidden_resources_this_turn.get()
+    if cached is not None:
+        return cached
+
     url = _api_url("api/Message/CBGetHiddenResourceList")
     authentication = authenticate()
     if not authentication:
+        _hidden_resources_this_turn.set([])
         return []
     headers = {"Authorization": f"Bearer {authentication}"}
     try:
-        response = requests.get(url, headers=headers, timeout=30)
+        response = requests.get(url, headers=headers, timeout=15)
         response.raise_for_status()
         data = response.json()
         if isinstance(data, list):
-            return data
-        if isinstance(data, dict):
-            return data.get("hiddenResources") or data.get("uids") or []
-        return []
+            result = data
+        elif isinstance(data, dict):
+            result = data.get("hiddenResources") or data.get("uids") or []
+        else:
+            result = []
     except Exception as e:
-        print(f"API call failed (hidden resources): {e}")
-        return []
+        print(f"API call failed (hidden resources): {type(e).__name__}")
+        result = []
+    _hidden_resources_this_turn.set(result)
+    return result
 
 
 def _hit_fields(hit: Any) -> dict:
@@ -277,7 +330,12 @@ def rag_retrieval_tool(query: str) -> str:
     Returns:
         Retrieved information from the knowledge base
     """
+    exhausted = _agent_turn_exhausted()
+    if exhausted:
+        return exhausted
+
     clear_last_rag_metadata()  # reset for this tool call only (request-scoped)
+    _rag_calls_this_turn.set(int(_rag_calls_this_turn.get() or 0) + 1)
 
     ns = get_active_namespace()
     hidden_resources_list = Get_Hidden_Resource_List()

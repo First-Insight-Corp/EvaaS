@@ -1034,6 +1034,13 @@ class LLMInterface:
         )
         _token_values = {"input_tokens": 0, "output_tokens": 0}
 
+        from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
+        from chat_bot.Helper.chat_limits import (
+            MAX_AGENT_RECURSION_LIMIT,
+            MAX_AGENT_WALL_SECONDS,
+            MAX_RAG_TOOL_CALLS_PER_TURN,
+        )
+
         # Clear before invoke — never return another request's retrieval sources.
         rag_tool_module.clear_last_rag_metadata()
 
@@ -1042,11 +1049,38 @@ class LLMInterface:
         agent_messages = _chat_history_to_langchain_messages(chat_history)
         if not agent_messages:
             agent_messages = [HumanMessage(content="Hello")]
+
+        def _invoke_bounded():
+            # Budgets must be set in this worker so ContextVars apply to tool calls.
+            rag_tool_module.begin_agent_turn(
+                wall_seconds=MAX_AGENT_WALL_SECONDS,
+                max_rag_calls=MAX_RAG_TOOL_CALLS_PER_TURN,
+            )
+            try:
+                return agent_executor.invoke(
+                    {"messages": agent_messages},
+                    {"recursion_limit": MAX_AGENT_RECURSION_LIMIT},
+                )
+            finally:
+                rag_tool_module.end_agent_turn()
+
         try:
-            result = agent_executor.invoke({"messages": agent_messages})
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(_invoke_bounded)
+                result = future.result(timeout=MAX_AGENT_WALL_SECONDS)
+        except FuturesTimeout:
+            error_logger.error(
+                "Agent invoke exceeded wall-clock budget (%.1ss)",
+                MAX_AGENT_WALL_SECONDS,
+            )
+            rag_tool_module.clear_last_rag_metadata()
+            return _fallback, None, _token_values
         except Exception as e:
-            print(f"Got error at agent call ::: {e}")
-            error_logger.error(f"Agent invoke failed: {e}", exc_info=True)
+            # Includes langgraph GraphRecursionError when step budget is hit.
+            print(f"Got error at agent call ::: {type(e).__name__}")
+            error_logger.error(
+                "Agent invoke failed: %s", type(e).__name__, exc_info=True
+            )
             rag_tool_module.clear_last_rag_metadata()
             return _fallback, None, _token_values
 
