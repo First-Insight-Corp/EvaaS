@@ -57,10 +57,22 @@ _SENSITIVE_KEY_NORM = frozenset(
         "firstname",
         "lastname",
         "middlename",
+        "name",
         "fullname",
         "patientname",
         "insuredname",
         "subscribername",
+        "provider",
+        "providername",
+        "location",
+        "locationname",
+        "reason",
+        "reasonname",
+        "apptdate",
+        "appttime",
+        "appointmentdate",
+        "appointmenttime",
+        "appointmentstatus",
         "ssn",
         "socialsecurity",
         "socialsecuritynumber",
@@ -97,6 +109,26 @@ _SENSITIVE_KEY_NORM = frozenset(
         "chathistory",
         "userinfo",
         "query",
+        # Generic API envelopes — views put names/DOB/appointments under these.
+        "response",
+        "sessionmessageslist",
+        "sessionmessages",
+        "content",
+        "text",
+        "body",
+        "output",
+        "reply",
+        "botresponse",
+        "userinput",
+        "detail",
+        "details",
+        "description",
+        "note",
+        "notes",
+        "summary",
+        "error",
+        "errmsg",
+        "errormessage",
         # insurance card / image blobs
         "cardimage",
         "frontimage",
@@ -157,6 +189,7 @@ _SENSITIVE_KEY_FRAGMENTS = (
     "transcribed",
     "conversationhistory",
     "chathistory",
+    "sessionmessage",
     "cardimage",
     "frontimage",
     "backimage",
@@ -173,8 +206,9 @@ _BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*")
 _ASSIGN_SECRET_RE = re.compile(
     r'(?i)("?(?:password|token|otp|userOTP|secret|authorization|phone_number|'
     r'email_id|first_name|last_name|dob|PatientDob|MobileNumber|EmailId|'
-    r'patient_number|customer_id|insuredName)"?\s*[:=]\s*)'
-    r'("([^"\\]|\\.)*"|\'([^\'\\]|\\.)*\'|[^\s,;]+)'
+    r'patient_number|customer_id|insuredName|Name|Patient|Provider|Location|'
+    r'Reason|ApptDate|ApptTime|appointment)"?\s*[:=]\s*)'
+    r'("([^"\\]|\\.)*"|\'([^\'\\]|\\.)*\'|[^\s,;\n]+)'
 )
 _EMAIL_RE = re.compile(
     r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
@@ -187,6 +221,21 @@ _DATA_URI_IMAGE_RE = re.compile(
     re.IGNORECASE,
 )
 _LONG_BASE64_RE = re.compile(r"\b[A-Za-z0-9+/]{120,}={0,2}\b")
+# Prose / appointment copy that bypasses key denylists.
+_DOB_PROSE_RE = re.compile(
+    r"(?i)\b(?:dob|date\s*of\s*birth|born(?:\s+on)?|birthday)\b\s*[:=\-]?\s*"
+    r"(?:\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}-\d{2}-\d{2})"
+)
+_NAME_PROSE_RE = re.compile(
+    r"(?i)\b(?:patient\s*name|full\s*name|insured\s*name|first\s*name|last\s*name|"
+    r"name)\s*[:=]\s*[A-Za-z][A-Za-z'\-]*(?:\s+[A-Za-z][A-Za-z'\-]*){0,3}"
+)
+_APPT_PROSE_RE = re.compile(
+    r"(?i)\b(?:appointment(?:\s+status)?|provider|location|reason|"
+    r"appt(?:ointment)?\s*(?:date|time)|date|time)\s*[:=]\s*[^\n,;]+"
+)
+_ISO_DATE_RE = re.compile(r"\b(?:19|20)\d{2}-\d{2}-\d{2}\b")
+_US_DATE_RE = re.compile(r"\b\d{1,2}/\d{1,2}/\d{2,4}\b")
 
 
 def _norm_key(key: Any) -> str:
@@ -200,6 +249,29 @@ def _is_sensitive_key(key: Any) -> bool:
     if n in _SENSITIVE_KEY_NORM:
         return True
     return any(fragment in n for fragment in _SENSITIVE_KEY_FRAGMENTS)
+
+
+def _looks_like_json_container(text: str) -> bool:
+    s = text.lstrip()
+    return bool(s) and s[0] in "{["
+
+
+def _redact_json_encoded_string(text: str, depth: int) -> str:
+    """Parse JSON nested inside a string value, redact, and re-serialize."""
+    if len(text) > MAX_AUDIT_PARSE_CHARS:
+        return _redact_raw_string(text, truncate=True)
+    try:
+        parsed = json.loads(text)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return _redact_raw_string(text, truncate=True)
+    try:
+        redacted = _redact_obj(parsed, depth + 1)
+        out = json.dumps(redacted, ensure_ascii=False, default=str)
+    except Exception:
+        return _redact_raw_string(text, truncate=True)
+    if len(out) > MAX_AUDIT_BODY_CHARS:
+        return out[:MAX_AUDIT_BODY_CHARS] + "...[truncated]"
+    return out
 
 
 def _redact_obj(value: Any, depth: int = 0) -> Any:
@@ -218,6 +290,9 @@ def _redact_obj(value: Any, depth: int = 0) -> Any:
     if isinstance(value, tuple):
         return [_redact_obj(v, depth + 1) for v in value]
     if isinstance(value, str):
+        # JSON-encoded string values (e.g. double-encoded response bodies).
+        if _looks_like_json_container(value):
+            return _redact_json_encoded_string(value, depth)
         # Always truncate before regex — nested JSON strings skipped the body cap.
         return _redact_raw_string(value, truncate=True)
     return value
@@ -229,10 +304,15 @@ def _redact_raw_string(text: str, *, truncate: bool = True) -> str:
     text = _JWT_RE.sub(_REDACTED, text)
     text = _BEARER_RE.sub(f"Bearer {_REDACTED}", text)
     text = _ASSIGN_SECRET_RE.sub(rf"\1{_REDACTED}", text)
+    text = _DOB_PROSE_RE.sub(_REDACTED, text)
+    text = _NAME_PROSE_RE.sub(_REDACTED, text)
+    text = _APPT_PROSE_RE.sub(_REDACTED, text)
     text = _DATA_URI_IMAGE_RE.sub(f"data:image;base64,{_REDACTED}", text)
     text = _LONG_BASE64_RE.sub(_REDACTED, text)
     text = _EMAIL_RE.sub(_REDACTED, text)
     text = _PHONE_RE.sub(_REDACTED, text)
+    text = _ISO_DATE_RE.sub(_REDACTED, text)
+    text = _US_DATE_RE.sub(_REDACTED, text)
     return text
 
 

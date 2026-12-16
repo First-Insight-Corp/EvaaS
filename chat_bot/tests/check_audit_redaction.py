@@ -151,13 +151,77 @@ assert _is_sensitive_key("patient_phone_number")
 assert _is_sensitive_key("CB_PatientDob")
 assert _is_sensitive_key("insurance_card_image")
 assert not _is_sensitive_key("path")
-assert not _is_sensitive_key("locationName")
 assert not _is_sensitive_key("safe_flag")
+assert _is_sensitive_key("response")
+assert _is_sensitive_key("sessionMessagesList")
+assert _is_sensitive_key("locationName")
+
+# Generic envelopes must not ship appointment / chat prose in cleartext.
+envelope = redact_audit_body(
+    json.dumps(
+        {
+            "response": (
+                "Appointment canceled for Name: Pat Patient\n"
+                "DOB: 01/02/1990\nProvider: Dr Smith\nLocation: Main Clinic"
+            ),
+            "sessionMessagesList": [
+                {"role": "user", "content": "My DOB is 03/04/1991"},
+                {"role": "assistant", "content": "Your appointment is confirmed"},
+            ],
+            "path": "/ok/practice/bot",
+            "status": 200,
+        }
+    )
+)
+assert envelope is not None
+env = json.loads(envelope)
+assert env.get("response") == "[REDACTED]"
+assert env.get("sessionMessagesList") == "[REDACTED]"
+assert env.get("path") == "/ok/practice/bot"
+assert "Pat Patient" not in envelope
+assert "01/02/1990" not in envelope
+assert "Main Clinic" not in envelope
+
+# JSON-encoded string values must be walked, not only top-level keys.
+nested_json = redact_audit_body(
+    json.dumps(
+        {
+            "payload": json.dumps(
+                {
+                    "response": "Name: Ada Lovelace DOB: 1990-01-01",
+                    "first_name": "Ada",
+                    "ok": True,
+                }
+            ),
+            "path": "/ok",
+        }
+    )
+)
+assert nested_json is not None
+assert "Ada" not in nested_json
+assert "1990-01-01" not in nested_json
+assert "Lovelace" not in nested_json
+
+# Free-text prose (non-JSON body) must scrub labeled PHI, not only email/phone/JWT.
+prose = redact_audit_body(
+    "Booked for Name: Pat Patient DOB: 02/03/1988 "
+    "Provider: Dr Eye Location: West Wing Reason: Follow up "
+    "phone 555-222-3333"
+)
+assert prose is not None
+assert "Pat Patient" not in prose
+assert "02/03/1988" not in prose
+assert "Dr Eye" not in prose
+assert "West Wing" not in prose
+assert "555-222-3333" not in prose
 
 src = (ROOT / "Helper" / "audit_redact.py").read_text(encoding="utf-8", errors="replace")
 assert "_SENSITIVE_KEY_FRAGMENTS" in src
 assert "_DATA_URI_IMAGE_RE" in src or "data:image" in src
 assert "_is_sensitive_key" in src
+assert "_redact_json_encoded_string" in src or "json.loads(text)" in src
+assert "_DOB_PROSE_RE" in src or "date of birth" in src.lower()
+assert '"response"' in src
 
 mw = (ROOT / "middleware.py").read_text(encoding="utf-8", errors="replace")
 assert "redact_audit_body" in mw
