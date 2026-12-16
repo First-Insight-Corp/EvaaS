@@ -1982,9 +1982,22 @@ def homeSessionApi(request):
             selfInsurancePolicyText = selfInsurancePolicyText if selfInsurancePolicyText else DEFAULT_SELF_INSURANCE_POLICY_TEXT
 
             redis_set(session_id, f'emergencyTriage_{session_id}', emergencyTriage)
-    
-            if issessionMessagesPresent:
-                json_str = json.dumps(sessionMessagesList)  # Converts Python objects to a JSON formatted string
+
+            from chat_bot.Helper.verified_patient import (
+                ensure_visitor_phi_scope,
+                get_verified_identity,
+            )
+
+            # Backend-restored transcripts are PHI — only return while OTP identity
+            # is still live for this visitor+bot (same lifetime as Redis/SQLite PHI).
+            ensure_visitor_phi_scope(session_id)
+            identity = get_verified_identity(session_id)
+            otp_owns_transcript = bool(
+                identity
+                and str(identity.get("bot_id") or "") == str(website_id)
+            )
+            if issessionMessagesPresent and otp_owns_transcript:
+                json_str = json.dumps(sessionMessagesList)
             else:
                 json_str = None
 
