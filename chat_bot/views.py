@@ -190,17 +190,54 @@ def get_vendor_credentials(bot_id):
 
 from chat_bot.get_practices import PracticeDetails
 
+# Shared landing-page credential cache must not grow from attacker-chosen path labels.
+_PATH_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+MAX_PRACTICES_DICTIONARY_ENTRIES = 8
+
+
+def _safe_path_segment(raw: str, *, name: str) -> str:
+    value = (raw or "").strip()
+    if not _PATH_SEGMENT_RE.fullmatch(value):
+        raise ValueError(f"Invalid {name} in path")
+    return value
+
+
+def _bounded_practice_cache(
+    existing: dict, key: str, value, *, replace_all: bool
+) -> dict:
+    """Return a size-bounded practices_dictionary update."""
+    if replace_all:
+        # Page-bootstrap Redis slot is shared: one practice entry only.
+        return {key: value}
+    out = dict(existing or {})
+    out[key] = value
+    if len(out) <= MAX_PRACTICES_DICTIONARY_ENTRIES:
+        return out
+    # Evict other keys first so the current practice always fits.
+    for stale in list(out.keys()):
+        if stale == key:
+            continue
+        del out[stale]
+        if len(out) <= MAX_PRACTICES_DICTIONARY_ENTRIES:
+            break
+    return out
+
+
 def get_auth_maximEyes_credentials(session_id, path, request):
-    practice = path.split('/')[-2]
-    bot_id = path.split('/')[-1]
+    parts = [p for p in (path or "").split("/") if p]
+    if len(parts) < 2:
+        raise ValueError("Path must include practice and bot segments")
+    practice = _safe_path_segment(parts[-2], name="practice")
+    bot_id = _safe_path_segment(parts[-1], name="bot_id")
     bindings_key = "practices_bot_bindings"
 
     try:
         from chat_bot.Helper.verified_patient import get_verified_identity
+        from chat_bot.Helper.verified_patient import is_page_bootstrap_session
 
         practices_dictionary = redis_get(session_id, "practices_dictionary") or {}
         bot_bindings = redis_get(session_id, bindings_key) or {}
-        from chat_bot.Helper.verified_patient import is_page_bootstrap_session
+        bootstrap = is_page_bootstrap_session(session_id)
 
         identity = get_verified_identity(session_id) or {}
         bound_bot = identity.get("bot_id")
@@ -212,7 +249,7 @@ def get_auth_maximEyes_credentials(session_id, path, request):
         if (
             bound_bot
             and str(bound_bot) != str(bot_id)
-            and not is_page_bootstrap_session(session_id)
+            and not bootstrap
         ):
             error_logger.error(
                 "Credential re-point blocked: verified bot=%s request bot=%s practice=%s",
@@ -237,8 +274,18 @@ def get_auth_maximEyes_credentials(session_id, path, request):
 
             if status == 200:
                 prac_obj = PracticeDetails(cred).l
-                practices_dictionary[practice] = prac_obj
-                bot_bindings[practice] = bot_id
+                practices_dictionary = _bounded_practice_cache(
+                    practices_dictionary,
+                    practice,
+                    prac_obj,
+                    replace_all=bootstrap,
+                )
+                bot_bindings = _bounded_practice_cache(
+                    bot_bindings,
+                    practice,
+                    bot_id,
+                    replace_all=bootstrap,
+                )
                 redis_set(session_id, "practices_dictionary", practices_dictionary)
                 redis_set(session_id, bindings_key, bot_bindings)
             else:
