@@ -3853,35 +3853,42 @@ def log_error(e):
 #=============================================================================================================================>>>>>
 #=============================================================================================================================>>>>>
 
-# @csrf_protect
-@csrf_exempt
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
 def get_tags_cs(request):
+    """Tag chat sessions via LLM. Requires a guest/user JWT — not a public OpenAI sink."""
+    from chat_bot.Helper.chat_limits import (
+        tagging_rate_limited,
+        truncate_tag_conversation,
+    )
+
+    path = ""
+    session_id = ""
     try:
-        data = json.loads(request.body.decode('utf-8'))
-        path = data.get('path', '')
-        session_id = data.get('session_id', '')
-        print(f"Session ID here ::::: {session_id}")
+        data = json.loads(request.body.decode("utf-8"))
+        path = data.get("path", "")
+        # Prefer JWT visitor_id; ignore caller-supplied session_id for authz/rate keys.
+        session_id = get_visitor_id_from_request(request, default_id="")
+        if not session_id:
+            return JsonResponse({"error": "Authentication required."}, status=401)
+        if tagging_rate_limited(session_id, request=request):
+            return JsonResponse(
+                {"error": "Too many tagging requests. Please wait a moment."},
+                status=429,
+            )
+
         log_event(path, "Function call : get_tags_cs (file Name : views.py)", 108, session_id)
-        # Log and print for debugging
-        
-        print('Inside getAItags get_tags_cs function')
-        
-        # Only allow POST requests
-        if request.method == "POST":
-            data = json.loads(request.body.decode('utf-8'))
-            conversation = data.get('conversation', '') or data.get('Conversation', '')
-            
-            if conversation:
-                # log_to_tag_logger(f"Conversation Received {session_id}:: {conversation}")
-                print('Tags request is:', conversation)
-            else:
-                log_to_tag_logger(f"Conversation Missing :: Please provide the chat for tagging.")
-                print("Please provide the chat for tagging.")
-                return JsonResponse({"error": "No conversation provided!"}, status=400)
+        print("Inside getAItags get_tags_cs function")
 
+        conversation = truncate_tag_conversation(
+            data.get("conversation", "") or data.get("Conversation", "")
+        )
+        if not conversation:
+            log_to_tag_logger("Conversation Missing :: Please provide the chat for tagging.")
+            return JsonResponse({"error": "No conversation provided!"}, status=400)
 
-            model_prompt_for_tagging = (
-                f"""<|begin_of_text|><|start_header_id|>system<|end_header_id|>
+        model_prompt_for_tagging = (
+            f"""<|begin_of_text|><|start_header_id|>system<|end_header_id|>
                 Review the entire chat history between User/Patient and Chatbot. Based on the conversation content, return "ActionRequired" if the session requires further attention from a human agent or the user/patient’s last question is not answered by the chatbot.
                 
                 Also, provide the relevant tags describing the main topics discussed. The tags must be chosen from the following fixed categories and must be returned **exactly as written below**, without any modifications or variations:
@@ -3909,39 +3916,41 @@ def get_tags_cs(request):
                 <|start_header_id|>user<|end_header_id|>
                 {conversation}<|eot_id|><|start_header_id|>assistant<|end_header_id|>
                 """
+        )
+
+        try:
+            messages = [{"role": "system", "content": model_prompt_for_tagging}]
+            response_content = llm.get_intent(messages)
+            response = response_content.content.strip()
+            # Do not log full conversation (PHI); length only.
+            log_to_tag_logger(
+                f"Tagging ok session={session_id} chars={len(conversation)}"
+            )
+        except Exception as e:
+            log_to_tag_logger(f"Error during LLM processing: {type(e).__name__}")
+            return JsonResponse(
+                {"error": "Internal server error during LLM processing."}, status=500
             )
 
-            
-            # Replace with actual LLM logic
-            try:
-                
-                messages = [{"role": "system", "content": model_prompt_for_tagging}]
-                response_content = llm.get_intent(messages)
-                response = response_content.content.strip()
+        log_event(
+            path,
+            "Function call Completed Successfully: get_tags_cs (file Name : views.py)",
+            108,
+            session_id,
+        )
+        return JsonResponse({"response": response}, status=200)
 
-                log_to_tag_logger(f"Conversation Received {conversation}:: \n Response here :: {response}")
-                print('Tags response is:', response)
-            except Exception as e:
-                log_to_tag_logger(f"Error during LLM processing: {str(e)}")
-                return JsonResponse({"error": "Internal server error during LLM processing."}, status=500)
-
-            # Return the response
-            # log_to_tag_logger(f"Response : {response}")
-            log_event(path, "Function call Completed Successfully: get_tags_cs (file Name : views.py)", 108, session_id)
-            return JsonResponse({"response": response}, status=200)
-        else:
-            # Handle non-POST requests
-            log_to_tag_logger({"error": "Invalid request method. Only POST is allowed."})
-            log_event(path, "Function call Completed first else: get_tags_cs (file Name : views.py)", 108, session_id)
-            return JsonResponse({"error": "Invalid request method. Only POST is allowed."}, status=405)
-    
     except json.JSONDecodeError:
-        log_event(path, "Function call Got Exception: get_tags_cs (file Name : views.py)", 108, session_id)
         log_to_tag_logger({"error": "Invalid JSON in request body."})
         return JsonResponse({"error": "Invalid JSON in request body."}, status=400)
     except Exception as e:
-        log_event(path, "Function call Got Exception 2: get_tags_cs (file Name : views.py)", 108, session_id)
-        log_to_tag_logger(f"Unexpected Error: {str(e)}")
+        log_event(
+            path,
+            "Function call Got Exception 2: get_tags_cs (file Name : views.py)",
+            108,
+            session_id,
+        )
+        log_to_tag_logger(f"Unexpected Error: {type(e).__name__}")
         return JsonResponse({"error": "Internal server error."}, status=500)
 
 

@@ -13,6 +13,11 @@ MAX_CHAT_TURNS_PER_IP_PER_MINUTE = 20
 CHAT_RATE_WINDOW_SECONDS = 60
 MAX_ANON_TOKENS_PER_IP_PER_MINUTE = 10
 ANON_TOKEN_RATE_WINDOW_SECONDS = 60
+# getAItags / get_tags_cs — paid LLM calls; must not be anonymous or unbounded.
+MAX_TAG_CONVERSATION_CHARS = 8000
+MAX_TAG_REQUESTS_PER_MINUTE = 6
+MAX_TAG_REQUESTS_PER_IP_PER_MINUTE = 12
+TAG_RATE_WINDOW_SECONDS = 60
 
 
 def truncate_chat_input(text: str) -> str:
@@ -94,4 +99,33 @@ def anonymous_token_rate_limited(client_ip: Optional[str] = None, request=None) 
         f"anon_token_ip:{ip}",
         MAX_ANON_TOKENS_PER_IP_PER_MINUTE,
         ANON_TOKEN_RATE_WINDOW_SECONDS,
+    )
+
+
+def truncate_tag_conversation(text: str) -> str:
+    if text is None:
+        return ""
+    text = str(text)
+    if len(text) <= MAX_TAG_CONVERSATION_CHARS:
+        return text
+    return text[:MAX_TAG_CONVERSATION_CHARS]
+
+
+def tagging_rate_limited(
+    session_id: str, client_ip: Optional[str] = None, request=None
+) -> bool:
+    """Throttle paid tagging LLM calls by visitor and client IP."""
+    if request is not None and not client_ip:
+        client_ip = client_ip_from_request(request)
+    if session_id and _rate_limited(
+        f"tag_rate:{session_id}",
+        MAX_TAG_REQUESTS_PER_MINUTE,
+        TAG_RATE_WINDOW_SECONDS,
+    ):
+        return True
+    ip = (client_ip or "").strip() or "unknown"
+    return _rate_limited(
+        f"tag_rate_ip:{ip}",
+        MAX_TAG_REQUESTS_PER_IP_PER_MINUTE,
+        TAG_RATE_WINDOW_SECONDS,
     )
