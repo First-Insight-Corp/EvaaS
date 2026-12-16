@@ -205,12 +205,15 @@ def main() -> None:
     assert 'challenge.get("account_id")' in otp_fn
 
     views = (ROOT / "views.py").read_text(encoding="utf-8", errors="replace")
-    gcid = views[
-        views.find("def get_customer_id_from_details") : views.find(
-            "def get_customer_id_from_details"
-        )
-        + 3500
-    ]
+    import re as _re
+
+    gcid_m = _re.search(
+        r"^def get_customer_id_from_details\(request\):.*?(?=\n^def |\Z)",
+        views,
+        _re.M | _re.S,
+    )
+    assert gcid_m, "missing get_customer_id_from_details"
+    gcid = gcid_m.group(0)
     assert "identity_id=bound" in gcid.replace(" ", "") or 'identity_id=bound["identity_id"]' in gcid
 
     print("OK: verified patient binding checks passed")

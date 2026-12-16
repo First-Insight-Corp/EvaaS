@@ -2785,7 +2785,6 @@ def api_getCustomer_id(request,firstName,lastName,dob,phoneNumber,email):
     path_var = data.get('path', '')
     session_id = get_visitor_id_from_request(request) or "66af8813-cd41-4235-b9be-5712f6f96d6f"
     token = get_auth_maximEyes_credentials(session_id, path_var, request)
-    tab_id = data.get('tab_id', '')
     # Do not print demographics (PHI).
     # The URL of the API you want to call
     url = f"{base_url}api/Home/CB_GetCustomerIdFromDetails" 
@@ -2819,8 +2818,8 @@ def api_getCustomer_id(request,firstName,lastName,dob,phoneNumber,email):
         if response_data:
             customer_id = str(response_data.get("customerId"))
             # customer_id = response_data
-            # request.session['customer_id'] = response_data
-            request.session[f'customer_id_{tab_id}'] = customer_id
+            # Fixed key only — never interpolate client tab_id into session keys.
+            request.session["customer_id"] = customer_id
             # data['customer_id']= response_data
             # data['user_id']= response_data
         else:
@@ -3968,11 +3967,18 @@ def get_customer_id_from_details(request):
     if request.method == "POST":
         
         session_id = get_visitor_id_from_request(request)
-        print("Visitor ID from token:", session_id) 
+        print("Visitor ID from token:", session_id)
+
+        from chat_bot.Helper.chat_limits import create_customer_rate_limited
+
+        # OTP guests can still flood Redis / upstream — throttle by visitor + IP.
+        if create_customer_rate_limited(session_id, request=request):
+            return JsonResponse(
+                {"error": "Rate limit exceeded. Try again later."},
+                status=429,
+            )
         
         data = json.loads(request.body.decode('utf-8'))
-        tab_id = data.get('tab_id', '')
-        
 
         path = data.get('path', '')
         practice = path.split('/')[-2]
@@ -4029,8 +4035,9 @@ def get_customer_id_from_details(request):
                 # assigning customerId here
                 # customer_id = response_data.customerId;
                 customer_id = response_data.get('customerId')
-                # request.session[f'customer_id_{tab_id}'] = customer_id
-                redis_set(session_id, f'customer_id_{tab_id}', customer_id)
+                # Do not write customer_id_{tab_id}: tab_id is client-controlled,
+                # never read back, and filled the shared Redis hash (session DoS).
+                # Customer id is retained only via bind_verified_patient below.
                 # CAS onto the identity that drove this lookup — never whatever
                 # is current after a concurrent OTP for another bot.
                 if not bind_verified_patient(
@@ -4049,7 +4056,7 @@ def get_customer_id_from_details(request):
             return JsonResponse(response_data)
         except requests.exceptions.RequestException as e:
             print(f"API call failed: {e}")
-            return JsonResponse({"error": f"Failed to connect to API: {str(e)}"}, status=500)
+            return JsonResponse({"error": "Failed to connect to API."}, status=500)
     else:
         return JsonResponse({"error": "Invalid HTTP method. Use POST."}, status=405)
     

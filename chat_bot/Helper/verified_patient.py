@@ -79,6 +79,13 @@ def clear_visitor_phi_state(session_id: Optional[str]) -> None:
             redis_delete(session_id, key)
         except Exception:
             pass
+    # Legacy per-tab customer_id_{tab_id} fields — attacker-chosen tab_id filled Redis.
+    try:
+        from chat_bot.redis_session import redis_delete_prefix
+
+        redis_delete_prefix(session_id, "customer_id_", max_keys=256)
+    except Exception:
+        pass
     try:
         from chat_bot.models import ChatHistory, UserProfile
 

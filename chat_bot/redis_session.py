@@ -25,6 +25,35 @@ def redis_delete(session_id: str, key: str):
     redis_key = f"session:{session_id}"
     redis_client.hdel(redis_key, key)
 
+
+def redis_delete_prefix(session_id: str, prefix: str, *, max_keys: int = 256) -> int:
+    """
+    Delete hash fields whose names start with `prefix`.
+
+    Caps how many fields are scanned/deleted so a bloated session cannot turn
+    cleanup into another Redis DoS.
+    """
+    if not session_id or not prefix:
+        return 0
+    redis_key = f"session:{session_id}"
+    deleted = 0
+    try:
+        fields = redis_client.hkeys(redis_key) or []
+    except Exception:
+        return 0
+    for field in fields:
+        if deleted >= max_keys:
+            break
+        name = field.decode("utf-8", errors="replace") if isinstance(field, bytes) else str(field)
+        if name.startswith(prefix):
+            try:
+                redis_client.hdel(redis_key, field)
+                deleted += 1
+            except Exception:
+                continue
+    return deleted
+
+
 def redis_clear_session(session_id: str):
     """Delete the entire session."""
     redis_key = f"session:{session_id}"
