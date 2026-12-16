@@ -203,11 +203,14 @@ _JWT_RE = re.compile(
     r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"
 )
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*")
+# Separators must not use adjacent \s*…\s* (ReDoS on long whitespace runs).
+_SEP_ASSIGN = r"[ \t]{0,8}[:=][ \t]{0,8}"
+_SEP_DOB = r"(?:[ \t]{0,8}[:=\-][ \t]{0,8}|[ \t]{1,16})"
 _ASSIGN_SECRET_RE = re.compile(
     r'(?i)("?(?:password|token|otp|userOTP|secret|authorization|phone_number|'
     r'email_id|first_name|last_name|dob|PatientDob|MobileNumber|EmailId|'
     r'patient_number|customer_id|insuredName|Name|Patient|Provider|Location|'
-    r'Reason|ApptDate|ApptTime|appointment)"?\s*[:=]\s*)'
+    r'Reason|ApptDate|ApptTime|appointment)"?' + _SEP_ASSIGN + r")"
     r'("([^"\\]|\\.)*"|\'([^\'\\]|\\.)*\'|[^\s,;\n]+)'
 )
 _EMAIL_RE = re.compile(
@@ -223,16 +226,21 @@ _DATA_URI_IMAGE_RE = re.compile(
 _LONG_BASE64_RE = re.compile(r"\b[A-Za-z0-9+/]{120,}={0,2}\b")
 # Prose / appointment copy that bypasses key denylists.
 _DOB_PROSE_RE = re.compile(
-    r"(?i)\b(?:dob|date\s*of\s*birth|born(?:\s+on)?|birthday)\b\s*[:=\-]?\s*"
-    r"(?:\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}-\d{2}-\d{2})"
+    r"(?i)\b(?:dob|date[ \t]{1,3}of[ \t]{1,3}birth|born(?:[ \t]{1,3}on)?|birthday)\b"
+    + _SEP_DOB
+    + r"(?:\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}-\d{2}-\d{2})"
 )
 _NAME_PROSE_RE = re.compile(
-    r"(?i)\b(?:patient\s*name|full\s*name|insured\s*name|first\s*name|last\s*name|"
-    r"name)\s*[:=]\s*[A-Za-z][A-Za-z'\-]*(?:\s+[A-Za-z][A-Za-z'\-]*){0,3}"
+    r"(?i)\b(?:patient[ \t]{1,3}name|full[ \t]{1,3}name|insured[ \t]{1,3}name|"
+    r"first[ \t]{1,3}name|last[ \t]{1,3}name|name)\b"
+    + _SEP_ASSIGN
+    + r"[A-Za-z][A-Za-z'\-]*(?:[ \t]+[A-Za-z][A-Za-z'\-]*){0,3}"
 )
 _APPT_PROSE_RE = re.compile(
-    r"(?i)\b(?:appointment(?:\s+status)?|provider|location|reason|"
-    r"appt(?:ointment)?\s*(?:date|time)|date|time)\s*[:=]\s*[^\n,;]+"
+    r"(?i)\b(?:appointment(?:[ \t]{1,3}status)?|provider|location|reason|"
+    r"appt(?:ointment)?[ \t]{1,3}(?:date|time)|date|time)\b"
+    + _SEP_ASSIGN
+    + r"[^\n,;]{1,200}"
 )
 _ISO_DATE_RE = re.compile(r"\b(?:19|20)\d{2}-\d{2}-\d{2}\b")
 _US_DATE_RE = re.compile(r"\b\d{1,2}/\d{1,2}/\d{2,4}\b")

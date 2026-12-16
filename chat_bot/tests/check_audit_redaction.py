@@ -222,6 +222,23 @@ assert "_is_sensitive_key" in src
 assert "_redact_json_encoded_string" in src or "json.loads(text)" in src
 assert "_DOB_PROSE_RE" in src or "date of birth" in src.lower()
 assert '"response"' in src
+# ReDoS: adjacent optional whitespace around optional separator must stay gone.
+assert r"\s*[:=\-]?\s*" not in src
+assert r"\s*[:=\-]?\s*" not in (ROOT / "Helper" / "audit_redact.py").read_text(
+    encoding="utf-8", errors="replace"
+).replace("\\\\", "")
+assert "_SEP_DOB" in src and "{0,8}" in src
+
+# Crafted DOB keyword + long whitespace must finish quickly (was quadratic).
+import time
+
+evil = "dob" + (" " * 50000) + "x"
+t0 = time.perf_counter()
+scrubbed_evil = redact_audit_body(evil)
+elapsed = time.perf_counter() - t0
+assert scrubbed_evil is not None
+assert elapsed < 0.5, f"FAIL: DOB prose redact took {elapsed:.2f}s (ReDoS?)"
+print(f"OK: DOB whitespace ReDoS probe finished in {elapsed:.3f}s")
 
 mw = (ROOT / "middleware.py").read_text(encoding="utf-8", errors="replace")
 assert "redact_audit_body" in mw
