@@ -16,8 +16,9 @@ FETCH_READ_TIMEOUT_SECONDS = 5
 MAX_DOWNLOAD_SECONDS = 20
 ALLOWED_SCHEMES = frozenset({"https"})
 
-# Guest JWTs are free — bound paid Groq + worker time per visitor.
+# Guest JWTs are free / remintable — bound paid Groq + worker time per visitor AND IP.
 MAX_TRANSCRIPT_PER_MINUTE = 3
+MAX_TRANSCRIPT_PER_IP_PER_MINUTE = 10
 TRANSCRIPT_RATE_WINDOW_SECONDS = 60
 
 
@@ -124,13 +125,49 @@ def download_limited(url: str) -> bytes:
         return bytes(buf)
 
 
-def transcript_rate_limited(visitor_id: str) -> bool:
-    """True if this visitor should be denied another transcription this minute."""
+def _atomic_rate_bump(key: str, limit: int, window: int) -> bool:
+    """
+    Atomically consume one slot. True if this key is over `limit`.
+
+    get+set races let concurrent requests all see the old count and exceed the
+    budget; add+incr serializes the counter.
+    """
     from django.core.cache import cache
 
-    key = f"transcript_rate:{visitor_id or 'unknown'}"
-    used = int(cache.get(key) or 0)
-    if used >= MAX_TRANSCRIPT_PER_MINUTE:
+    if cache.add(key, 1, timeout=window):
+        return False
+    try:
+        used = int(cache.incr(key))
+    except ValueError:
+        cache.set(key, 1, timeout=window)
+        return False
+    return used > limit
+
+
+def transcript_rate_limited(
+    visitor_id: str,
+    client_ip: Optional[str] = None,
+    request=None,
+) -> bool:
+    """
+    True if transcription should be denied this minute.
+
+    visitor_id alone is insufficient — AnonymousTokenView remints freely — so
+    also enforce a per-IP budget with an atomic counter.
+    """
+    if request is not None and not client_ip:
+        from chat_bot.Helper.chat_limits import client_ip_from_request
+
+        client_ip = client_ip_from_request(request)
+    if _atomic_rate_bump(
+        f"transcript_rate:{visitor_id or 'unknown'}",
+        MAX_TRANSCRIPT_PER_MINUTE,
+        TRANSCRIPT_RATE_WINDOW_SECONDS,
+    ):
         return True
-    cache.set(key, used + 1, timeout=TRANSCRIPT_RATE_WINDOW_SECONDS)
-    return False
+    ip = (client_ip or "").strip() or "unknown"
+    return _atomic_rate_bump(
+        f"transcript_rate_ip:{ip}",
+        MAX_TRANSCRIPT_PER_IP_PER_MINUTE,
+        TRANSCRIPT_RATE_WINDOW_SECONDS,
+    )

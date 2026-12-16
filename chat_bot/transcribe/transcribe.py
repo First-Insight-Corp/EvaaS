@@ -32,7 +32,8 @@ def _visitor_id(request) -> str:
 def generate_transcript(request):
     folder_path = None
     try:
-        if transcript_rate_limited(_visitor_id(request)):
+        # visitor_id is remintable — throttle by visitor and client IP atomically.
+        if transcript_rate_limited(_visitor_id(request), request=request):
             return JsonResponse(
                 {"error": "Transcription rate limit exceeded. Try again shortly."},
                 status=429,
