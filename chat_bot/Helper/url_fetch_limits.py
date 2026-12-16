@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import ipaddress
 import socket
+import threading
 import time
 from dataclasses import dataclass
-from typing import Optional, Union
+from typing import Any, Optional, Union
 from urllib.parse import urlsplit, urlunsplit
 
 import requests
@@ -22,6 +23,11 @@ ALLOWED_SCHEMES = frozenset({"https"})
 MAX_TRANSCRIPT_PER_MINUTE = 3
 MAX_TRANSCRIPT_PER_IP_PER_MINUTE = 10
 TRANSCRIPT_RATE_WINDOW_SECONDS = 60
+# Concurrent downloads hold Django workers; rate limits alone do not cap in-flight.
+MAX_TRANSCRIPT_IN_FLIGHT_PER_VISITOR = 1
+MAX_TRANSCRIPT_IN_FLIGHT_PER_IP = 2
+# Auto-expire abandoned slots (download + Groq + margin).
+TRANSCRIPT_IN_FLIGHT_TTL_SECONDS = MAX_DOWNLOAD_SECONDS + 90
 
 # Explicit non-global networks `ipaddress` flags miss on some Python versions
 # (notably CGNAT 100.64.0.0/10).
@@ -203,30 +209,56 @@ def validate_public_https_url(url: str) -> Optional[str]:
     return None
 
 
-def download_limited(url: str) -> bytes:
-    """Stream-download url with per-read timeout, overall deadline, and size cap.
+def _remaining_timeouts(deadline: float) -> tuple[float, float]:
+    """Connect/read timeouts that shrink so the wall-clock deadline is honored."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise ValueError("Audio download timed out.")
+    connect = min(float(FETCH_CONNECT_TIMEOUT_SECONDS), remaining)
+    read = min(float(FETCH_READ_TIMEOUT_SECONDS), remaining)
+    # requests rejects non-positive timeouts.
+    connect = max(connect, 0.05)
+    read = max(read, 0.05)
+    return connect, read
 
-    DNS is resolved once and the TCP/TLS connection is pinned to that IP so a
-    second lookup cannot retarget the request (DNS rebinding / parser mismatch).
 
-    Untrusted hosts can advertise Content-Encoding bombs. Disable urllib3/requests
-    auto-decoding so application size caps apply to wire bytes (CVE-2025-66471 /
-    CVE-2025-66418). Prefer a patched urllib3 (>=2.6.0) as well.
-    """
-    target = resolve_public_https_target(url)
-    deadline = time.monotonic() + MAX_DOWNLOAD_SECONDS
+def _close_download_handles(box: dict[str, Any]) -> None:
+    response = box.get("response")
+    session = box.get("session")
+    try:
+        if response is not None:
+            response.close()
+    except Exception:
+        pass
+    try:
+        if session is not None:
+            session.close()
+    except Exception:
+        pass
+
+
+def _download_limited_once(
+    target: SafeHttpsTarget, deadline: float, box: dict[str, Any]
+) -> bytes:
+    """Fetch body with size caps; caller enforces the hard wall-clock join."""
     session = requests.Session()
+    box["session"] = session
     session.mount(
         "https://",
         _PinnedHTTPSAdapter(server_hostname=target.hostname),
     )
-    with session.get(
-        target.pinned_url,
-        stream=True,
-        timeout=(FETCH_CONNECT_TIMEOUT_SECONDS, FETCH_READ_TIMEOUT_SECONDS),
-        allow_redirects=False,  # redirects can hop to link-local/metadata
-        headers={"Host": target.hostname},
-    ) as response:
+    try:
+        connect, read = _remaining_timeouts(deadline)
+        response = session.get(
+            target.pinned_url,
+            stream=True,
+            timeout=(connect, read),
+            allow_redirects=False,  # redirects can hop to link-local/metadata
+            headers={"Host": target.hostname},
+        )
+        box["response"] = response
+        if time.monotonic() > deadline:
+            raise ValueError("Audio download timed out.")
         if response.status_code != 200:
             raise ValueError("Failed to download audio file.")
         # Reject transport compression on attacker-controlled URLs — decoding
@@ -246,12 +278,25 @@ def download_limited(url: str) -> bytes:
                 if "too large" in str(e):
                     raise
         buf = bytearray()
-        # iter_content(decode_unicode=False) still may decode content-encoding
-        # unless raw.decode_content is False; read via raw to be sure.
+        # Small reads so the wall-clock check runs often (slowloris / trickle).
         while True:
             if time.monotonic() > deadline:
                 raise ValueError("Audio download timed out.")
-            chunk = response.raw.read(64 * 1024)
+            # Shrink the underlying socket timeout toward the remaining budget.
+            try:
+                _, read = _remaining_timeouts(deadline)
+                if getattr(response, "raw", None) is not None:
+                    response.raw.decode_content = False
+                    fp = getattr(response.raw, "fp", None)
+                    sock = getattr(fp, "raw", None) if fp is not None else None
+                    sock = getattr(sock, "_sock", sock)
+                    if sock is not None and hasattr(sock, "settimeout"):
+                        sock.settimeout(read)
+            except ValueError:
+                raise
+            except Exception:
+                pass
+            chunk = response.raw.read(8 * 1024)
             if not chunk:
                 break
             buf.extend(chunk)
@@ -260,6 +305,54 @@ def download_limited(url: str) -> bytes:
         if time.monotonic() > deadline:
             raise ValueError("Audio download timed out.")
         return bytes(buf)
+    finally:
+        _close_download_handles(box)
+
+
+def download_limited(url: str) -> bytes:
+    """Stream-download url with per-read timeout, overall deadline, and size cap.
+
+    DNS is resolved once and the TCP/TLS connection is pinned to that IP so a
+    second lookup cannot retarget the request (DNS rebinding / parser mismatch).
+
+    The wall-clock budget covers the header phase inside session.get as well as
+    body reads: work runs in a daemon thread and is abandoned (sockets closed)
+    when MAX_DOWNLOAD_SECONDS elapses — per-recv timeouts alone cannot stop
+    slowloris that trickles under FETCH_READ_TIMEOUT_SECONDS.
+
+    Untrusted hosts can advertise Content-Encoding bombs. Disable urllib3/requests
+    auto-decoding so application size caps apply to wire bytes (CVE-2025-66471 /
+    CVE-2025-66418). Prefer a patched urllib3 (>=2.6.0) as well.
+    """
+    target = resolve_public_https_target(url)
+    deadline = time.monotonic() + MAX_DOWNLOAD_SECONDS
+    box: dict[str, Any] = {
+        "data": None,
+        "error": None,
+        "session": None,
+        "response": None,
+    }
+
+    def _worker() -> None:
+        try:
+            box["data"] = _download_limited_once(target, deadline, box)
+        except Exception as exc:  # noqa: BLE001 — surface to caller thread
+            box["error"] = exc
+
+    thread = threading.Thread(target=_worker, name="download_limited", daemon=True)
+    thread.start()
+    # Hard join: covers TLS/headers inside session.get, not only body reads.
+    thread.join(MAX_DOWNLOAD_SECONDS)
+    if thread.is_alive():
+        # Unblock a stuck get/read so the worker can exit and free resources.
+        _close_download_handles(box)
+        thread.join(1.0)
+        raise ValueError("Audio download timed out.")
+    if box["error"] is not None:
+        raise box["error"]
+    if box["data"] is None:
+        raise ValueError("Audio download timed out.")
+    return box["data"]
 
 
 def _atomic_rate_bump(key: str, limit: int, window: int) -> bool:
@@ -308,3 +401,87 @@ def transcript_rate_limited(
         MAX_TRANSCRIPT_PER_IP_PER_MINUTE,
         TRANSCRIPT_RATE_WINDOW_SECONDS,
     )
+
+
+def _inflight_keys(visitor_id: str, client_ip: str) -> tuple[str, str]:
+    vid = (visitor_id or "").strip() or "unknown"
+    ip = (client_ip or "").strip() or "unknown"
+    return (f"transcript_inflight:{vid}", f"transcript_inflight_ip:{ip}")
+
+
+def _acquire_inflight_counter(key: str, limit: int) -> bool:
+    """True if a slot was acquired under `limit`."""
+    from django.core.cache import cache
+
+    if cache.add(key, 1, timeout=TRANSCRIPT_IN_FLIGHT_TTL_SECONDS):
+        return True
+    try:
+        used = int(cache.incr(key))
+    except ValueError:
+        cache.set(key, 1, timeout=TRANSCRIPT_IN_FLIGHT_TTL_SECONDS)
+        return True
+    if used > limit:
+        try:
+            cache.decr(key)
+        except Exception:
+            pass
+        return False
+    return True
+
+
+def _release_inflight_counter(key: str) -> None:
+    from django.core.cache import cache
+
+    try:
+        left = int(cache.decr(key))
+        if left <= 0:
+            cache.delete(key)
+    except Exception:
+        try:
+            cache.delete(key)
+        except Exception:
+            pass
+
+
+def transcript_acquire(
+    visitor_id: str,
+    client_ip: Optional[str] = None,
+    request=None,
+) -> bool:
+    """
+    Consume rate-limit + in-flight slots. True if the request may proceed.
+
+    Pair with transcript_release in a finally block so downloads in flight are
+    capped (rate limits alone do not free Django workers during slowloris).
+    """
+    if request is not None and not client_ip:
+        from chat_bot.Helper.chat_limits import client_ip_from_request
+
+        client_ip = client_ip_from_request(request)
+    ip = (client_ip or "").strip() or "unknown"
+    # Rate budget first (does not need release).
+    if transcript_rate_limited(visitor_id, client_ip=ip):
+        return False
+    v_key, ip_key = _inflight_keys(visitor_id, ip)
+    if not _acquire_inflight_counter(v_key, MAX_TRANSCRIPT_IN_FLIGHT_PER_VISITOR):
+        return False
+    if not _acquire_inflight_counter(ip_key, MAX_TRANSCRIPT_IN_FLIGHT_PER_IP):
+        _release_inflight_counter(v_key)
+        return False
+    return True
+
+
+def transcript_release(
+    visitor_id: str,
+    client_ip: Optional[str] = None,
+    request=None,
+) -> None:
+    """Release in-flight slots acquired by transcript_acquire."""
+    if request is not None and not client_ip:
+        from chat_bot.Helper.chat_limits import client_ip_from_request
+
+        client_ip = client_ip_from_request(request)
+    ip = (client_ip or "").strip() or "unknown"
+    v_key, ip_key = _inflight_keys(visitor_id, ip)
+    _release_inflight_counter(v_key)
+    _release_inflight_counter(ip_key)

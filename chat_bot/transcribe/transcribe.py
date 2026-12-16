@@ -9,7 +9,12 @@ from rest_framework.permissions import IsAuthenticated
 from groq import Groq
 
 from dotenv import load_dotenv
-from chat_bot.Helper.url_fetch_limits import download_limited, transcript_rate_limited
+from chat_bot.Helper.audio_limits import ensure_audio_duration_allowed
+from chat_bot.Helper.url_fetch_limits import (
+    download_limited,
+    transcript_acquire,
+    transcript_release,
+)
 
 load_dotenv()
 client = Groq(api_key=os.getenv("GROQ_TRANSCRIBE_API_KEY", ""))
@@ -31,13 +36,16 @@ def _visitor_id(request) -> str:
 @permission_classes([IsAuthenticated])
 def generate_transcript(request):
     folder_path = None
+    visitor_id = _visitor_id(request)
+    slot_held = False
     try:
-        # visitor_id is remintable — throttle by visitor and client IP atomically.
-        if transcript_rate_limited(_visitor_id(request), request=request):
+        # visitor_id is remintable — throttle by visitor/IP and cap downloads in flight.
+        if not transcript_acquire(visitor_id, request=request):
             return JsonResponse(
                 {"error": "Transcription rate limit exceeded. Try again shortly."},
                 status=429,
             )
+        slot_held = True
 
         audio_link = request.POST.get("audio_link") or (
             request.data.get("audio_link") if hasattr(request, "data") else None
@@ -47,6 +55,8 @@ def generate_transcript(request):
 
         try:
             audio_bytes = download_limited(audio_link)
+            # Duration drives Groq cost/quota — size + rate caps alone are insufficient.
+            ensure_audio_duration_allowed(audio_bytes)
         except ValueError as e:
             return JsonResponse({"error": str(e)}, status=400)
         except Exception:
@@ -81,6 +91,11 @@ def generate_transcript(request):
             {"status": "transcription failed", "error": str(e)}, status=500
         )
     finally:
+        if slot_held:
+            try:
+                transcript_release(visitor_id, request=request)
+            except Exception:
+                pass
         if folder_path and os.path.exists(folder_path):
             try:
                 shutil.rmtree(folder_path)

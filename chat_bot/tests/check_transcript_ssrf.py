@@ -43,7 +43,14 @@ assert "transcript_rate_limited" in limits
 assert "transcript_rate_ip:" in limits
 assert "MAX_TRANSCRIPT_PER_IP_PER_MINUTE" in limits
 assert "cache.add(" in limits and "cache.incr(" in limits
-assert "timeout=(FETCH_CONNECT_TIMEOUT_SECONDS, FETCH_READ_TIMEOUT_SECONDS)" in limits
+# Wall-clock must cover session.get headers, not only body reads.
+assert "thread.join(MAX_DOWNLOAD_SECONDS)" in limits.replace(" ", "")
+assert "_remaining_timeouts" in limits
+assert "threading.Thread" in limits
+assert "transcript_acquire" in limits
+assert "transcript_release" in limits
+assert "transcript_inflight:" in limits
+assert "MAX_TRANSCRIPT_IN_FLIGHT_PER_IP" in limits
 assert "decode_content = False" in limits
 assert "response.raw.read" in limits
 assert "resolve_public_https_target" in limits
@@ -59,7 +66,9 @@ src = (ROOT / "transcribe" / "transcribe.py").read_text(
 )
 assert "IsAuthenticated" in src
 assert "download_limited" in src
-assert "transcript_rate_limited" in src
+assert "transcript_acquire" in src
+assert "transcript_release" in src
+assert "ensure_audio_duration_allowed" in src
 assert "request=request" in src
 assert "429" in src
 assert "requests.get(audio_link" not in src
@@ -97,9 +106,13 @@ sys.modules.setdefault("django.core", ModuleType("django.core"))
 sys.modules.setdefault("django", ModuleType("django"))
 
 from chat_bot.Helper.url_fetch_limits import (  # noqa: E402
+    MAX_TRANSCRIPT_IN_FLIGHT_PER_IP,
+    MAX_TRANSCRIPT_IN_FLIGHT_PER_VISITOR,
     MAX_TRANSCRIPT_PER_IP_PER_MINUTE,
     MAX_TRANSCRIPT_PER_MINUTE,
+    transcript_acquire,
     transcript_rate_limited,
+    transcript_release,
 )
 
 ip = "203.0.113.50"
@@ -114,4 +127,42 @@ assert transcript_rate_limited(
     "visitor-extra", client_ip=ip
 ), "FAIL: reminted visitor_id bypassed transcript IP cap"
 
-print("OK: generate_transcript has auth, SSRF-safe fetch, overall deadline, IP throttle")
+# In-flight downloads must be capped (rate limits alone do not free workers).
+_cache_data.clear()
+
+
+class _CacheWithDecr(_Cache):
+    def decr(self, key):  # type: ignore[no-untyped-def]
+        if key not in _cache_data:
+            raise ValueError("missing")
+        _cache_data[key] = int(_cache_data[key]) - 1
+        return _cache_data[key]
+
+
+dj_cache.cache = _CacheWithDecr()  # type: ignore[attr-defined]
+_cache_data.clear()
+assert transcript_acquire("visitor-flight", client_ip="198.51.100.7")
+assert not transcript_acquire(
+    "visitor-flight", client_ip="198.51.100.8"
+), "FAIL: per-visitor in-flight cap missing"
+transcript_release("visitor-flight", client_ip="198.51.100.7")
+assert transcript_acquire("visitor-flight", client_ip="198.51.100.7")
+transcript_release("visitor-flight", client_ip="198.51.100.7")
+
+_cache_data.clear()
+held = []
+for i in range(MAX_TRANSCRIPT_IN_FLIGHT_PER_IP):
+    vid = f"visitor-ip-{i}"
+    assert transcript_acquire(vid, client_ip="203.0.113.77"), i
+    held.append(vid)
+assert not transcript_acquire(
+    "visitor-ip-extra", client_ip="203.0.113.77"
+), "FAIL: per-IP in-flight cap missing"
+for vid in held:
+    transcript_release(vid, client_ip="203.0.113.77")
+assert MAX_TRANSCRIPT_IN_FLIGHT_PER_VISITOR >= 1
+
+print(
+    "OK: generate_transcript has auth, SSRF-safe fetch, wall-clock deadline, "
+    "in-flight + IP throttle"
+)
