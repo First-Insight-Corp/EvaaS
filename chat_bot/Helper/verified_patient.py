@@ -1,6 +1,7 @@
 """Server-side binding of OTP-verified visitor → practice/contact/patient."""
 from __future__ import annotations
 
+import time
 import uuid
 from typing import Any, Optional
 
@@ -14,6 +15,9 @@ from chat_bot.redis_session import (
 VERIFIED_IDENTITY_KEY = "verified_identity"
 OTP_CHALLENGE_KEY = "otp_challenge"
 OTP_SUCCESS = "One-Time Password (OTP) validated successfully."
+# Absolute max age for OTP ownership on a guest JWT (shared kiosk / family PC).
+# Independent of Redis hash TTL — other session writes must not extend OTP life.
+VERIFIED_IDENTITY_MAX_AGE_SECONDS = 30 * 60
 # Legacy shared id used by unauthenticated page loads — never mix with visitor OTP state.
 SHARED_BOOTSTRAP_SESSION_ID = "66af8813-cd41-4235-b9be-5712f6f96d6f"
 PAGE_BOOTSTRAP_PREFIX = "pagebootstrap:"
@@ -53,9 +57,27 @@ def bot_id_from_path(path: str) -> str:
     return parts[-1] if parts else ""
 
 
+def clear_verified_identity(session_id: Optional[str]) -> None:
+    """End OTP ownership for this visitor (reset / end-chat / expiry)."""
+    if not session_id or is_page_bootstrap_session(session_id):
+        return
+    redis_delete(session_id, VERIFIED_IDENTITY_KEY)
+    clear_otp_challenge(session_id)
+
+
 def get_verified_identity(session_id: str) -> Optional[dict[str, Any]]:
     identity = redis_get(session_id, VERIFIED_IDENTITY_KEY)
-    return identity if isinstance(identity, dict) else None
+    if not isinstance(identity, dict):
+        return None
+    # Absolute age — do not trust Redis TTL alone (any redis_set refreshes it).
+    try:
+        verified_at = float(identity.get("verified_at") or 0)
+    except (TypeError, ValueError):
+        verified_at = 0.0
+    if verified_at <= 0 or (time.time() - verified_at) > VERIFIED_IDENTITY_MAX_AGE_SECONDS:
+        clear_verified_identity(session_id)
+        return None
+    return identity
 
 
 def select_single_otp_channel(
@@ -193,6 +215,8 @@ def store_otp_verified_identity(
             "account_id": str(account_id),
             # Stable id for compare-and-swap binds — do not reuse across OTP cycles.
             "identity_id": str(uuid.uuid4()),
+            # Wall-clock start of OTP ownership — never refreshed by later binds.
+            "verified_at": time.time(),
             "phone": phone,
             "email": email,
             "first_name": _norm_name(data.get("first_name")),
