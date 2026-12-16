@@ -19,8 +19,12 @@ assert "ssl_certfile=ssl_certfile" in main
 assert 'os.getenv("MCP_HOST", "127.0.0.1")' in src or "os.getenv('MCP_HOST', '127.0.0.1')" in src
 assert 'os.getenv("MCP_HOST", "0.0.0.0")' not in src
 assert "0.0.0.0" not in src.split("FastMCP(")[1].split(")")[0] or True
-# Default host must be loopback in FastMCP constructor.
-assert re.search(r'host=os\.getenv\(\s*["\']MCP_HOST["\']\s*,\s*["\']127\.0\.0\.1["\']', src)
+# Default host must be loopback; empty env values go through normalize_mcp_host.
+assert "normalize_mcp_host" in src
+assert re.search(
+    r'host=normalize_mcp_host\(\s*os\.getenv\(\s*["\']MCP_HOST["\']\s*,\s*["\']127\.0\.0\.1["\']',
+    src,
+)
 
 tool = src[src.find("def ask_eyecare_kb") : src.find("if __name__")]
 assert "_ask_rate_limited" in tool
@@ -115,7 +119,12 @@ strong = "x" * ms.MIN_MCP_AUTH_TOKEN_CHARS
 assert ms.require_mcp_auth_token(strong) == strong
 
 # Loopback without TLS is allowed; all-interfaces / LAN without TLS is not.
-assert ms.require_safe_mcp_bind("127.0.0.1") == (None, None)
+assert ms.require_safe_mcp_bind("127.0.0.1") == ("127.0.0.1", None, None)
+# Empty MCP_HOST must normalize to loopback for both check and bind (not 0.0.0.0).
+assert ms.normalize_mcp_host("") == "127.0.0.1"
+assert ms.normalize_mcp_host("   ") == "127.0.0.1"
+assert ms.require_safe_mcp_bind("") == ("127.0.0.1", None, None)
+assert ms.require_safe_mcp_bind("   ") == ("127.0.0.1", None, None)
 try:
     ms.require_safe_mcp_bind("0.0.0.0")
     raise AssertionError("0.0.0.0 without TLS did not refuse")
@@ -126,9 +135,13 @@ try:
     raise AssertionError("LAN bind without TLS did not refuse")
 except SystemExit:
     pass
-cert, key = ms.require_safe_mcp_bind(
+host, cert, key = ms.require_safe_mcp_bind(
     "0.0.0.0", certfile="/tmp/cert.pem", keyfile="/tmp/key.pem"
 )
-assert cert and key
+assert host == "0.0.0.0" and cert and key
+# uvicorn must listen on the normalized host returned by the guard.
+main = src[src.find('if __name__ == "__main__"') :]
+assert "bind_host" in main and "host=bind_host" in main.replace(" ", "")
+assert "normalize_mcp_host" in src
 
 print("OK: MCP server requires strong token, loopback default, TLS off-loopback")

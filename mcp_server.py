@@ -130,19 +130,31 @@ def resolve_mcp_tls_files(
     return cert, key
 
 
+def normalize_mcp_host(host: Optional[str]) -> str:
+    """
+    Empty / whitespace MCP_HOST must not mean 'all interfaces'.
+
+    asyncio/uvicorn treat host='' as 0.0.0.0; treat it as loopback instead.
+    """
+    h = (host or "").strip()
+    return h or "127.0.0.1"
+
+
 def require_safe_mcp_bind(
     host: str,
     certfile: Optional[str] = None,
     keyfile: Optional[str] = None,
-) -> Tuple[Optional[str], Optional[str]]:
+) -> Tuple[str, Optional[str], Optional[str]]:
     """
     Refuse plain-HTTP binds on all interfaces / LAN addresses.
 
+    Returns the normalized host that must be used for the actual listen socket
+    (never bind a raw empty MCP_HOST after validating a rewritten loopback).
     Loopback may use HTTP for local agents. Anything else must use TLS so the
     shared bearer token cannot be sniffed on the network path.
     """
     cert, key = resolve_mcp_tls_files(certfile, keyfile)
-    host = (host or "").strip() or "127.0.0.1"
+    host = normalize_mcp_host(host)
     if host in ("0.0.0.0", "::", "[::]"):
         if not (cert and key):
             raise SystemExit(
@@ -155,7 +167,7 @@ def require_safe_mcp_bind(
             f"Refusing to bind MCP on non-loopback host {host!r} without TLS. "
             "Set MCP_SSL_CERTFILE and MCP_SSL_KEYFILE, or use MCP_HOST=127.0.0.1."
         )
-    return cert, key
+    return host, cert, key
 
 
 def _ask_rate_limited(bucket: str = "global") -> bool:
@@ -223,7 +235,8 @@ mcp = FastMCP(
         "and returns a reasoned answer with any relevant resource links."
     ),
     # Default loopback — never advertise 0.0.0.0 so bearer tokens stay off the LAN.
-    host=os.getenv("MCP_HOST", "127.0.0.1"),
+    # Normalize here too: MCP_HOST= (empty) must not become all-interfaces.
+    host=normalize_mcp_host(os.getenv("MCP_HOST", "127.0.0.1")),
     port=int(os.getenv("MCP_PORT", "8001")),
 )
 
@@ -337,7 +350,7 @@ if __name__ == "__main__":
     import uvicorn
 
     token = require_mcp_auth_token()
-    ssl_certfile, ssl_keyfile = require_safe_mcp_bind(mcp.settings.host)
+    bind_host, ssl_certfile, ssl_keyfile = require_safe_mcp_bind(mcp.settings.host)
     app = mcp.streamable_http_app()
     app.add_middleware(BearerAuthMiddleware, token=token)
     logger.info("Bearer-token authentication is ENABLED (required).")
@@ -346,7 +359,7 @@ if __name__ == "__main__":
         logger.info(
             "TLS disabled — listening on loopback only (%s). "
             "Set MCP_SSL_CERTFILE/MCP_SSL_KEYFILE for remote HTTPS.",
-            mcp.settings.host,
+            bind_host,
         )
     else:
         logger.info("TLS enabled via MCP_SSL_CERTFILE / MCP_SSL_KEYFILE.")
@@ -355,13 +368,13 @@ if __name__ == "__main__":
         "Starting MCP server (streamable-%s) on %s://%s:%s%s",
         scheme,
         scheme,
-        mcp.settings.host,
+        bind_host,
         mcp.settings.port,
         mcp.settings.streamable_http_path,
     )
     uvicorn.run(
         app,
-        host=mcp.settings.host,
+        host=bind_host,
         port=mcp.settings.port,
         ssl_certfile=ssl_certfile,
         ssl_keyfile=ssl_keyfile,
