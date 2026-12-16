@@ -495,15 +495,21 @@ def otp_response_is_success(response_text: str) -> bool:
 # Server-side OTP brute-force / send limits (do not rely on client JS).
 # Per issued code: hard fail cap, then the challenge is retired (code unusable).
 MAX_OTP_ATTEMPTS = 5
-# Failure budgets are scoped to (recipient, client_ip) — never a global
-# per-recipient counter that an outsider can fill to lock out the owner.
+# Per (recipient, client_ip) — slows one source without a tiny global lockout.
 MAX_OTP_RECIPIENT_FAILURES = 10
 OTP_RECIPIENT_FAILURE_TTL_SECONDS = 24 * 60 * 60
-# Lifetime budget per recipient+IP (not wiped on success). Far below 4-digit space.
+# Lifetime budget per recipient+IP (not wiped on success).
 MAX_OTP_RECIPIENT_FAILURES_LIFETIME = 25
 OTP_RECIPIENT_LIFETIME_TTL_SECONDS = 10 * 365 * 24 * 60 * 60  # ~10y; cache requires TTL
+# Recipient-only budgets (no IP). Required so rotating IPs cannot enumerate a
+# 4-digit code. Far below 10_000; may temporarily block OTP for that recipient
+# if abused — preferable to identity takeover.
+MAX_OTP_RECIPIENT_FAILURES_GLOBAL = 40
+MAX_OTP_RECIPIENT_FAILURES_GLOBAL_LIFETIME = 80
 MAX_OTP_SENDS = 3
 OTP_SEND_WINDOW_SECONDS = 15 * 60
+# Per-recipient send cap across all IPs/sessions (stops code refill via IP rotation).
+MAX_OTP_SENDS_PER_RECIPIENT = 5
 # Caps not tied to recipient — stop SMS-pumping via rotating destinations / reminted JWTs.
 MAX_OTP_SENDS_PER_SESSION = 5
 MAX_OTP_SENDS_PER_IP = 10
@@ -537,7 +543,19 @@ def _otp_recipient_ip_lifetime_key(challenge: dict[str, Any], client_ip: str) ->
     )
 
 
-# Back-compat aliases for tests / older names — IP-scoped, not global.
+def _otp_recipient_global_daily_key(challenge: dict[str, Any]) -> str:
+    return f"otp_fail_recipient_daily:{otp_recipient_key(challenge)}"
+
+
+def _otp_recipient_global_lifetime_key(challenge: dict[str, Any]) -> str:
+    return f"otp_fail_recipient_lifetime:{otp_recipient_key(challenge)}"
+
+
+def _otp_send_recipient_global_key(challenge: dict[str, Any]) -> str:
+    return f"otp_send_recipient:{otp_recipient_key(challenge)}"
+
+
+# Back-compat aliases for tests / older names.
 def _otp_recipient_failure_key(
     challenge: dict[str, Any], client_ip: str = "unknown"
 ) -> str:
@@ -641,6 +659,17 @@ def _recipient_ip_failures_at_cap(
     )
 
 
+def _recipient_global_failures_at_cap(challenge: dict[str, Any]) -> bool:
+    from django.core.cache import cache
+
+    daily = int(cache.get(_otp_recipient_global_daily_key(challenge)) or 0)
+    lifetime = int(cache.get(_otp_recipient_global_lifetime_key(challenge)) or 0)
+    return (
+        daily >= MAX_OTP_RECIPIENT_FAILURES_GLOBAL
+        or lifetime >= MAX_OTP_RECIPIENT_FAILURES_GLOBAL_LIFETIME
+    )
+
+
 def otp_attempts_blocked(
     session_id: str,
     practice: str,
@@ -661,6 +690,8 @@ def otp_attempts_blocked(
     code_used = int(cache.get(_otp_code_failure_key(session_id, challenge)) or 0)
     if code_used >= MAX_OTP_ATTEMPTS or _challenge_fail_count(challenge) >= MAX_OTP_ATTEMPTS:
         return True
+    if _recipient_global_failures_at_cap(challenge):
+        return True
     return _recipient_ip_failures_at_cap(challenge, client_ip or "unknown")
 
 
@@ -675,9 +706,9 @@ def reserve_otp_attempt(
     """
     Atomically consume one guess slot before calling CB_ValidateOTP.
 
-    Failure budgets are per (recipient, client_ip) so one attacker cannot lock
-    the real owner out of OTP. Parallel validates still cannot bypass the
-    per-code cap. Returns (allowed, live_challenge).
+    Budgets: per-code, per (recipient, IP), and recipient-only (blocks IP-rotation
+    enumeration of a short OTP). Lifetime recipient counters are never cleared
+    on success. Returns (allowed, live_challenge).
     """
     del practice
     if not challenge:
@@ -701,6 +732,14 @@ def reserve_otp_attempt(
         _otp_recipient_ip_lifetime_key(live, ip),
         OTP_RECIPIENT_LIFETIME_TTL_SECONDS,
     )
+    global_daily = _bump_counter(
+        _otp_recipient_global_daily_key(live),
+        OTP_RECIPIENT_FAILURE_TTL_SECONDS,
+    )
+    global_lifetime = _bump_counter(
+        _otp_recipient_global_lifetime_key(live),
+        OTP_RECIPIENT_LIFETIME_TTL_SECONDS,
+    )
     code_count = _bump_counter(
         _otp_code_failure_key(session_id, live),
         OTP_RECIPIENT_FAILURE_TTL_SECONDS,
@@ -713,6 +752,8 @@ def reserve_otp_attempt(
         code_count > MAX_OTP_ATTEMPTS
         or daily_count > MAX_OTP_RECIPIENT_FAILURES
         or lifetime_count > MAX_OTP_RECIPIENT_FAILURES_LIFETIME
+        or global_daily > MAX_OTP_RECIPIENT_FAILURES_GLOBAL
+        or global_lifetime > MAX_OTP_RECIPIENT_FAILURES_GLOBAL_LIFETIME
     ):
         clear_otp_challenge(session_id)
         return False, None
@@ -756,7 +797,7 @@ def clear_otp_failures(
     client_ip: Optional[str] = None,
     request=None,
 ) -> None:
-    """Clear per-code / daily IP counters — never the lifetime IP budget."""
+    """Clear per-code / daily IP counters — never lifetime or global recipient budgets."""
     from django.core.cache import cache
 
     if request is not None and not client_ip:
@@ -788,8 +829,13 @@ def otp_send_blocked(
         client_ip = _client_ip_from_request(request)
     ip = _normalize_client_ip(client_ip)
     # Attacker who already burned failure budget from this IP cannot keep
-    # requesting codes for the same victim; the owner on another IP still can.
+    # requesting codes for the same victim; the owner on another IP still can
+    # unless the recipient-global guess budget is exhausted.
+    if _recipient_global_failures_at_cap(challenge):
+        return True
     if _recipient_ip_failures_at_cap(challenge, ip):
+        return True
+    if int(cache.get(_otp_send_recipient_global_key(challenge)) or 0) >= MAX_OTP_SENDS_PER_RECIPIENT:
         return True
     if int(cache.get(_otp_send_ip_key(challenge, ip)) or 0) >= MAX_OTP_SENDS:
         return True
@@ -814,16 +860,20 @@ def reserve_otp_send(
     Atomically consume one OTP-send slot before calling CB_SendOTP.
 
     Check-then-record after the upstream call lets parallel guests all see the
-    old count and exceed MAX_OTP_SENDS. Reservation also bumps session-wide and
-    IP-wide counters so rotating recipients cannot SMS-pump past the per-
-    recipient cap.
+    old count and exceed MAX_OTP_SENDS. Reservation also bumps session-wide,
+    IP-wide, and recipient-global counters so rotating IPs cannot refill codes.
     """
     if request is not None and not client_ip:
         client_ip = _client_ip_from_request(request)
     ip = _normalize_client_ip(client_ip)
+    if _recipient_global_failures_at_cap(challenge):
+        return False
     if _recipient_ip_failures_at_cap(challenge, ip):
         return False
 
+    recipient_global_count = _bump_counter(
+        _otp_send_recipient_global_key(challenge), OTP_SEND_WINDOW_SECONDS
+    )
     recipient_ip_count = _bump_counter(
         _otp_send_ip_key(challenge, ip), OTP_SEND_WINDOW_SECONDS
     )
@@ -837,7 +887,8 @@ def reserve_otp_send(
     ip_count = _bump_counter(_otp_send_ip_global_key(ip), OTP_SEND_WINDOW_SECONDS)
 
     if (
-        recipient_ip_count > MAX_OTP_SENDS
+        recipient_global_count > MAX_OTP_SENDS_PER_RECIPIENT
+        or recipient_ip_count > MAX_OTP_SENDS
         or any(c > MAX_OTP_SENDS for c in session_recipient_counts)
         or session_count > MAX_OTP_SENDS_PER_SESSION
         or ip_count > MAX_OTP_SENDS_PER_IP

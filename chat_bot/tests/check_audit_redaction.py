@@ -107,6 +107,28 @@ assert "BBBB" not in scrubbed
 
 assert redact_audit_body("<!DOCTYPE html><html>secret-page</html>") == "[omitted html response]"
 
+from chat_bot.Helper.audit_redact import (  # noqa: E402
+    MAX_AUDIT_BODY_CHARS,
+    MAX_AUDIT_PARSE_CHARS,
+)
+
+# Nested JSON strings must truncate before regex (DoS via huge string values).
+huge = "a" * (MAX_AUDIT_BODY_CHARS * 4)
+nested = redact_audit_body(json.dumps({"note": huge, "path": "/ok"}))
+assert nested is not None
+assert len(nested) <= MAX_AUDIT_BODY_CHARS + 64
+ar = (ROOT / "Helper" / "audit_redact.py").read_text(encoding="utf-8", errors="replace")
+active_ar = "\n".join(
+    ln for ln in ar.splitlines() if not ln.lstrip().startswith("#")
+)
+assert "_redact_raw_string(value, truncate=False)" not in active_ar
+assert "MAX_AUDIT_PARSE_CHARS" in active_ar
+assert "truncate=True" in active_ar
+# Oversized bodies skip json.loads entirely.
+oversized = redact_audit_body('{"x":"' + ("b" * (MAX_AUDIT_PARSE_CHARS + 100)) + '"}')
+assert oversized is not None
+assert len(oversized) <= MAX_AUDIT_BODY_CHARS + 64
+
 # Substring / variant keys must match, not only exact denylist entries.
 assert _is_sensitive_key("patient_phone_number")
 assert _is_sensitive_key("CB_PatientDob")

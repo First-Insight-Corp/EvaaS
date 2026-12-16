@@ -7,6 +7,9 @@ from typing import Any, Optional
 
 # Cap audit body size so HTML/error dumps cannot flood the audit API.
 MAX_AUDIT_BODY_CHARS = 8_000
+# Do not json.loads / walk bodies larger than this — unbounded nested strings
+# previously reached the regex chain at full length and stalled workers.
+MAX_AUDIT_PARSE_CHARS = 32_000
 
 _REDACTED = "[REDACTED]"
 
@@ -208,7 +211,8 @@ def _redact_obj(value: Any) -> Any:
     if isinstance(value, list):
         return [_redact_obj(v) for v in value]
     if isinstance(value, str):
-        return _redact_raw_string(value, truncate=False)
+        # Always truncate before regex — nested JSON strings skipped the body cap.
+        return _redact_raw_string(value, truncate=True)
     return value
 
 
@@ -238,10 +242,13 @@ def redact_audit_body(body: Optional[str]) -> Optional[str]:
     lower = stripped[:200].lower()
     if lower.startswith("<!doctype html") or lower.startswith("<html"):
         return "[omitted html response]"
+    # Oversized payloads: never json.loads / walk — truncate then regex once.
+    if len(stripped) > MAX_AUDIT_PARSE_CHARS:
+        return _redact_raw_string(stripped, truncate=True)
     try:
         parsed = json.loads(stripped)
     except (TypeError, ValueError, json.JSONDecodeError):
-        return _redact_raw_string(body)
+        return _redact_raw_string(body, truncate=True)
     redacted = _redact_obj(parsed)
     out = json.dumps(redacted, ensure_ascii=False, default=str)
     if len(out) > MAX_AUDIT_BODY_CHARS:

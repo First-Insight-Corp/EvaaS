@@ -1,4 +1,4 @@
-"""Fails if OTP lockouts race, refill forever, or lock out the real owner globally."""
+"""Fails if OTP lockouts race, refill forever, or allow IP-rotation enumeration."""
 from pathlib import Path
 import sys
 from types import ModuleType
@@ -76,12 +76,16 @@ sys.modules.setdefault("django", ModuleType("django"))
 from chat_bot.Helper.verified_patient import (  # noqa: E402
     MAX_OTP_ATTEMPTS,
     MAX_OTP_RECIPIENT_FAILURES,
+    MAX_OTP_RECIPIENT_FAILURES_GLOBAL,
+    MAX_OTP_RECIPIENT_FAILURES_GLOBAL_LIFETIME,
     MAX_OTP_RECIPIENT_FAILURES_LIFETIME,
     MAX_OTP_SENDS,
     MAX_OTP_SENDS_PER_IP,
+    MAX_OTP_SENDS_PER_RECIPIENT,
     OTP_RECIPIENT_FAILURE_TTL_SECONDS,
     OTP_RECIPIENT_LIFETIME_TTL_SECONDS,
     _otp_attempt_keys,
+    _otp_recipient_global_lifetime_key,
     _otp_recipient_ip_lifetime_key,
     clear_otp_failures,
     get_otp_challenge,
@@ -107,10 +111,6 @@ assert "otp_fail_recipient_ip_daily:email:victim@example.com:203.0.113.1" in a
 assert "otp_fail_code:sess-1:cid-test" in a
 assert all("lifetime" not in k for k in a)
 assert otp_recipient_key(challenge) == "email:victim@example.com"
-# Must not use a global (IP-less) recipient failure key for lockout.
-assert not any(
-    k.startswith("otp_fail_recipient_daily:email:") and k.count(":") == 2 for k in a
-)
 
 try:
     _otp_attempt_keys("sess-1", "p", data={"email_id": "attacker@x.com"})
@@ -123,8 +123,7 @@ sid = "visitor-otp-1"
 _store.clear()
 _cache_data.clear()
 remember_otp_challenge(
-    sid, phone="", email="victim@example.com", is_sms=False, is_email=True
-,
+    sid, phone="", email="victim@example.com", is_sms=False, is_email=True,
     bot_id="bot-1",
     account_id="acct-1",
 )
@@ -144,49 +143,34 @@ assert allowed == MAX_OTP_ATTEMPTS
 assert get_otp_challenge(sid) is None
 
 assert MAX_OTP_RECIPIENT_FAILURES_LIFETIME < 100
+assert MAX_OTP_RECIPIENT_FAILURES_GLOBAL < 100
+assert MAX_OTP_RECIPIENT_FAILURES_GLOBAL_LIFETIME < 200
+assert MAX_OTP_RECIPIENT_FAILURES_GLOBAL_LIFETIME < 10000
 assert OTP_RECIPIENT_LIFETIME_TTL_SECONDS >= 365 * 24 * 60 * 60
 assert OTP_RECIPIENT_FAILURE_TTL_SECONDS >= 24 * 60 * 60
 assert MAX_OTP_RECIPIENT_FAILURES > MAX_OTP_ATTEMPTS
 assert MAX_OTP_RECIPIENT_FAILURES_LIFETIME > MAX_OTP_RECIPIENT_FAILURES
+assert MAX_OTP_RECIPIENT_FAILURES_GLOBAL >= MAX_OTP_RECIPIENT_FAILURES_LIFETIME
+assert MAX_OTP_SENDS_PER_RECIPIENT >= MAX_OTP_SENDS
 
-# Attacker IP exhaustion must not block the owner on another IP.
+# Attacker IP exhaustion must not alone block the owner on another IP.
 _store.clear()
 _cache_data.clear()
 attacker = "visitor-attacker"
 owner = "visitor-owner"
 remember_otp_challenge(
-    attacker, phone="", email="victim3@example.com", is_sms=False, is_email=True
-,
+    attacker, phone="", email="victim3@example.com", is_sms=False, is_email=True,
     bot_id="bot-1",
     account_id="acct-1",
 )
 ach = get_otp_challenge(attacker)
 assert ach is not None
-# Burn lifetime budget from attacker IP.
-for i in range(MAX_OTP_RECIPIENT_FAILURES_LIFETIME):
-    remember_otp_challenge(
-        attacker, phone="", email="victim3@example.com", is_sms=False, is_email=True
-    ,
-    bot_id="bot-1",
-    account_id="acct-1",
-)
-    ach = get_otp_challenge(attacker)
-    assert ach is not None
-    ok, live = reserve_otp_attempt(
-        attacker, "practice", challenge=ach, client_ip="203.0.113.9"
-    )
-    if not ok:
-        # May exhaust per-code first; keep re-issuing until lifetime fills.
-        continue
-    ach = live or ach
-# Force lifetime over cap from attacker IP.
 for _ in range(MAX_OTP_RECIPIENT_FAILURES_LIFETIME + 2):
     remember_otp_challenge(
-        attacker, phone="", email="victim3@example.com", is_sms=False, is_email=True
-    ,
-    bot_id="bot-1",
-    account_id="acct-1",
-)
+        attacker, phone="", email="victim3@example.com", is_sms=False, is_email=True,
+        bot_id="bot-1",
+        account_id="acct-1",
+    )
     ach = get_otp_challenge(attacker)
     reserve_otp_attempt(
         attacker, "practice", challenge=ach, client_ip="203.0.113.9"
@@ -195,10 +179,8 @@ for _ in range(MAX_OTP_RECIPIENT_FAILURES_LIFETIME + 2):
 life_attacker = _otp_recipient_ip_lifetime_key(ach, "203.0.113.9")
 assert int(_cache_data.get(life_attacker) or 0) >= MAX_OTP_RECIPIENT_FAILURES_LIFETIME
 
-# Owner on a different IP can still reserve / is not send-blocked by attacker budget.
 remember_otp_challenge(
-    owner, phone="", email="victim3@example.com", is_sms=False, is_email=True
-,
+    owner, phone="", email="victim3@example.com", is_sms=False, is_email=True,
     bot_id="bot-1",
     account_id="acct-1",
 )
@@ -206,20 +188,85 @@ och = get_otp_challenge(owner)
 ok, _ = reserve_otp_attempt(
     owner, "practice", challenge=och, client_ip="198.51.100.50"
 )
-assert ok, "FAIL: owner IP locked out by attacker recipient failures"
+assert ok, "FAIL: owner IP locked out by single-attacker IP budget alone"
 assert not otp_send_blocked(
     owner, och, client_ip="198.51.100.50"
-), "FAIL: owner OTP send blocked by attacker failure budget"
+), "FAIL: owner OTP send blocked by single-attacker IP budget"
 assert otp_send_blocked(
     attacker, och, client_ip="203.0.113.9"
 ), "FAIL: attacker IP should remain send-blocked after burning budget"
 
-# clear_otp_failures must not wipe lifetime IP budget.
+# Rotating IPs must still hit the recipient-only (global) guess budget.
+_store.clear()
+_cache_data.clear()
+sid_rot = "visitor-rot"
+email = "enumerate@example.com"
+allowed_global = 0
+for i in range(MAX_OTP_RECIPIENT_FAILURES_GLOBAL_LIFETIME + 20):
+    remember_otp_challenge(
+        sid_rot, phone="", email=email, is_sms=False, is_email=True,
+        bot_id="bot-1",
+        account_id="acct-1",
+    )
+    ch_rot = get_otp_challenge(sid_rot)
+    assert ch_rot is not None
+    ok, live = reserve_otp_attempt(
+        sid_rot,
+        "practice",
+        challenge=ch_rot,
+        client_ip=f"203.0.113.{(i % 250) + 1}",
+    )
+    if ok:
+        allowed_global += 1
+        continue
+    break
+# Daily global fills first under rapid IP rotation (lifetime is the longer backstop).
+assert (
+    allowed_global == MAX_OTP_RECIPIENT_FAILURES_GLOBAL
+), f"FAIL: expected {MAX_OTP_RECIPIENT_FAILURES_GLOBAL} global daily guesses, got {allowed_global}"
+gkey = _otp_recipient_global_lifetime_key(
+    {"is_email": True, "email": email, "is_sms": False, "phone": ""}
+)
+assert int(_cache_data.get(gkey) or 0) >= MAX_OTP_RECIPIENT_FAILURES_GLOBAL
+# Further attempts from a fresh IP must be blocked.
+remember_otp_challenge(
+    sid_rot, phone="", email=email, is_sms=False, is_email=True,
+    bot_id="bot-1",
+    account_id="acct-1",
+)
+ch_rot = get_otp_challenge(sid_rot)
+ok, _ = reserve_otp_attempt(
+    sid_rot, "practice", challenge=ch_rot, client_ip="198.51.100.200"
+)
+assert not ok, "FAIL: recipient-global daily cap missing across IPs"
+
+# Lifetime recipient budget still blocks after daily would have been enough.
+_store.clear()
+_cache_data.clear()
+# Pre-fill lifetime near cap without daily key (simulate aged daily expiry).
+from django.core.cache import cache as _c
+
+pre_ch = {"is_email": True, "email": "life@example.com", "is_sms": False, "phone": ""}
+_c.set(
+    _otp_recipient_global_lifetime_key(pre_ch),
+    MAX_OTP_RECIPIENT_FAILURES_GLOBAL_LIFETIME,
+)
+remember_otp_challenge(
+    "visitor-life", phone="", email="life@example.com", is_sms=False, is_email=True,
+    bot_id="bot-1",
+    account_id="acct-1",
+)
+lch = get_otp_challenge("visitor-life")
+ok, _ = reserve_otp_attempt(
+    "visitor-life", "practice", challenge=lch, client_ip="203.0.113.1"
+)
+assert not ok, "FAIL: recipient-global lifetime cap not enforced"
+
+# clear_otp_failures must not wipe lifetime IP or global recipient budgets.
 _store.clear()
 _cache_data.clear()
 remember_otp_challenge(
-    sid, phone="", email="victim2@example.com", is_sms=False, is_email=True
-,
+    sid, phone="", email="victim2@example.com", is_sms=False, is_email=True,
     bot_id="bot-1",
     account_id="acct-1",
 )
@@ -231,9 +278,12 @@ for _ in range(3):
     assert ok
     ch = live or ch
 life_key = _otp_recipient_ip_lifetime_key(ch, "198.51.100.4")
+g_life = _otp_recipient_global_lifetime_key(ch)
 assert int(_cache_data.get(life_key) or 0) == 3
+assert int(_cache_data.get(g_life) or 0) == 3
 clear_otp_failures(sid, "practice", challenge=ch, client_ip="198.51.100.4")
 assert int(_cache_data.get(life_key) or 0) == 3
+assert int(_cache_data.get(g_life) or 0) == 3
 
 # reserve_otp_send must consume budget before CB_SendOTP (no check-then-record race).
 _store.clear()
@@ -249,6 +299,23 @@ for _ in range(MAX_OTP_SENDS):
 assert not reserve_otp_send(
     "sess-send", send_ch, client_ip="203.0.113.77"
 ), "FAIL: concurrent-style sends exceeded MAX_OTP_SENDS after reservation"
+
+# Rotating IPs cannot refill OTP sends for the same recipient.
+_store.clear()
+_cache_data.clear()
+send_victim = {
+    "is_sms": True,
+    "is_email": False,
+    "phone": "5553334444",
+    "email": "",
+}
+for i in range(MAX_OTP_SENDS_PER_RECIPIENT):
+    assert reserve_otp_send(
+        f"sess-r-{i}", send_victim, client_ip=f"198.51.100.{i + 1}"
+    ), i
+assert not reserve_otp_send(
+    "sess-r-extra", send_victim, client_ip="203.0.113.55"
+), "FAIL: recipient-global OTP send cap missing across IPs"
 
 # Rotating recipients still hits the IP-wide send cap (SMS-pumping defence).
 _store.clear()
@@ -284,8 +351,11 @@ assert val.find("reserve_otp_attempt(") < val.find('f"{base_url}CB_ValidateOTP"'
 vp = (ROOT / "Helper" / "verified_patient.py").read_text(encoding="utf-8", errors="replace")
 code = "\n".join(line for line in vp.splitlines() if not line.lstrip().startswith("#"))
 assert "otp_fail_recipient_ip_lifetime:" in code
-assert "otp_fail_recipient_lifetime:" not in code or "otp_fail_recipient_ip_lifetime:" in code
+assert "otp_fail_recipient_lifetime:" in code
+assert "otp_fail_recipient_daily:" in code
+assert "otp_send_recipient:" in code
+assert "MAX_OTP_RECIPIENT_FAILURES_GLOBAL" in code
 assert "def reserve_otp_send" in code
 assert "otp_send_ip:" in code
 assert "clear_otp_challenge(session_id)" in code
-print("OK: OTP failure caps are recipient+IP; owner not locked by attacker")
+print("OK: OTP caps include recipient-global budgets against IP-rotation enumeration")
