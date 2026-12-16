@@ -21,10 +21,23 @@ def _redis_delete(session_id, key, *a, **k):  # type: ignore[no-untyped-def]
     _store.pop((session_id, key), None)
 
 
+def _redis_hset_cas_identity(  # type: ignore[no-untyped-def]
+    session_id, key, expected_identity_id, new_value, expire_seconds=3600
+):
+    cur = _redis_get(session_id, key)
+    if not isinstance(cur, dict):
+        return False
+    if str(cur.get("identity_id") or "") != str(expected_identity_id):
+        return False
+    _redis_set(session_id, key, new_value)
+    return True
+
+
 stub = ModuleType("chat_bot.redis_session")
 stub.redis_set = _redis_set  # type: ignore[attr-defined]
 stub.redis_get = _redis_get  # type: ignore[attr-defined]
 stub.redis_delete = _redis_delete  # type: ignore[attr-defined]
+stub.redis_hset_cas_identity = _redis_hset_cas_identity  # type: ignore[attr-defined]
 sys.modules["chat_bot.redis_session"] = stub
 sys.modules.setdefault("chat_bot.redis_client", ModuleType("chat_bot.redis_client"))
 
@@ -111,6 +124,9 @@ _store.clear()
 _cache_data.clear()
 remember_otp_challenge(
     sid, phone="", email="victim@example.com", is_sms=False, is_email=True
+,
+    bot_id="bot-1",
+    account_id="acct-1",
 )
 ch = get_otp_challenge(sid)
 assert ch is not None and ch.get("challenge_id")
@@ -140,6 +156,9 @@ attacker = "visitor-attacker"
 owner = "visitor-owner"
 remember_otp_challenge(
     attacker, phone="", email="victim3@example.com", is_sms=False, is_email=True
+,
+    bot_id="bot-1",
+    account_id="acct-1",
 )
 ach = get_otp_challenge(attacker)
 assert ach is not None
@@ -147,7 +166,10 @@ assert ach is not None
 for i in range(MAX_OTP_RECIPIENT_FAILURES_LIFETIME):
     remember_otp_challenge(
         attacker, phone="", email="victim3@example.com", is_sms=False, is_email=True
-    )
+    ,
+    bot_id="bot-1",
+    account_id="acct-1",
+)
     ach = get_otp_challenge(attacker)
     assert ach is not None
     ok, live = reserve_otp_attempt(
@@ -161,7 +183,10 @@ for i in range(MAX_OTP_RECIPIENT_FAILURES_LIFETIME):
 for _ in range(MAX_OTP_RECIPIENT_FAILURES_LIFETIME + 2):
     remember_otp_challenge(
         attacker, phone="", email="victim3@example.com", is_sms=False, is_email=True
-    )
+    ,
+    bot_id="bot-1",
+    account_id="acct-1",
+)
     ach = get_otp_challenge(attacker)
     reserve_otp_attempt(
         attacker, "practice", challenge=ach, client_ip="203.0.113.9"
@@ -173,6 +198,9 @@ assert int(_cache_data.get(life_attacker) or 0) >= MAX_OTP_RECIPIENT_FAILURES_LI
 # Owner on a different IP can still reserve / is not send-blocked by attacker budget.
 remember_otp_challenge(
     owner, phone="", email="victim3@example.com", is_sms=False, is_email=True
+,
+    bot_id="bot-1",
+    account_id="acct-1",
 )
 och = get_otp_challenge(owner)
 ok, _ = reserve_otp_attempt(
@@ -191,6 +219,9 @@ _store.clear()
 _cache_data.clear()
 remember_otp_challenge(
     sid, phone="", email="victim2@example.com", is_sms=False, is_email=True
+,
+    bot_id="bot-1",
+    account_id="acct-1",
 )
 ch = get_otp_challenge(sid)
 for _ in range(3):

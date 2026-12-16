@@ -4,7 +4,12 @@ from __future__ import annotations
 import uuid
 from typing import Any, Optional
 
-from chat_bot.redis_session import redis_get, redis_set, redis_delete
+from chat_bot.redis_session import (
+    redis_get,
+    redis_set,
+    redis_delete,
+    redis_hset_cas_identity,
+)
 
 VERIFIED_IDENTITY_KEY = "verified_identity"
 OTP_CHALLENGE_KEY = "otp_challenge"
@@ -80,10 +85,18 @@ def remember_otp_challenge(
     email: Optional[str],
     is_sms: bool,
     is_email: bool,
+    bot_id: str,
+    account_id: str,
 ) -> None:
-    """Record which single recipient the OTP was issued to (server-side only)."""
+    """Record which single recipient the OTP was issued to (server-side only).
+
+    bot_id / account_id are fixed at send time so validate cannot re-point the
+    credential label to a different practice bot.
+    """
     if is_page_bootstrap_session(session_id):
         raise ValueError("Cannot issue OTP on a shared page session")
+    if not bot_id or not account_id:
+        raise ValueError("OTP challenge requires bot_id and account_id")
     if bool(is_sms) == bool(is_email):
         raise ValueError("OTP challenge must target exactly one channel")
     phone_n = _norm_phone(phone) if is_sms else ""
@@ -103,6 +116,8 @@ def remember_otp_challenge(
             "recipient_email": (email or "").strip() if is_email else "",
             "is_sms": bool(is_sms),
             "is_email": bool(is_email),
+            "bot_id": str(bot_id),
+            "account_id": str(account_id),
             "challenge_id": str(uuid.uuid4()),
             "fail_count": 0,
         },
@@ -164,6 +179,11 @@ def store_otp_verified_identity(
     if not challenge:
         raise ValueError("No OTP challenge on record for this session")
     phone, email = contacts_proved_by_otp(data, challenge)
+    # Challenge was issued for a specific bot/account — refuse cross-bot validate.
+    if str(challenge.get("bot_id") or "") != str(bot_id):
+        raise ValueError("OTP challenge is bound to a different bot")
+    if str(challenge.get("account_id") or "") != str(account_id):
+        raise ValueError("OTP challenge is bound to a different account")
     redis_set(
         session_id,
         VERIFIED_IDENTITY_KEY,
@@ -171,6 +191,8 @@ def store_otp_verified_identity(
             "practice": practice,
             "bot_id": str(bot_id),
             "account_id": str(account_id),
+            # Stable id for compare-and-swap binds — do not reuse across OTP cycles.
+            "identity_id": str(uuid.uuid4()),
             "phone": phone,
             "email": email,
             "first_name": _norm_name(data.get("first_name")),
@@ -231,11 +253,15 @@ def get_otp_bound_lookup_fields(
     """
     Demographics/contacts for patient lookup — only what OTP stored.
     Never trust request-supplied fields for binding lookups.
+    Includes identity_id so bind_verified_patient can CAS onto this snapshot.
     """
     identity = get_verified_identity(session_id)
     if not identity or not _identity_scoped_to_request(identity, practice, bot_id):
         return None
     if not identity.get("phone") and not identity.get("email"):
+        return None
+    identity_id = str(identity.get("identity_id") or "")
+    if not identity_id:
         return None
     return {
         "first_name": identity.get("first_name") or "",
@@ -243,19 +269,47 @@ def get_otp_bound_lookup_fields(
         "dob": str(identity.get("dob") or "").strip(),
         "phone_number": identity.get("phone") or "",
         "email": identity.get("email") or "",
+        "identity_id": identity_id,
+        "bot_id": str(identity.get("bot_id") or ""),
     }
 
 
 def bind_verified_patient(
-    session_id: str, patient_id: Any, customer_id: Any = None
-) -> None:
-    identity = get_verified_identity(session_id) or {}
+    session_id: str,
+    patient_id: Any,
+    customer_id: Any = None,
+    *,
+    bot_id: str,
+    identity_id: str,
+) -> bool:
+    """
+    Attach patient/customer ids only onto the identity that drove the lookup.
+
+    Plain read-modify-write is unsafe: a concurrent OTP for another bot can
+    replace the identity between lookup and bind. Requires bot_id + identity_id
+    from get_otp_bound_lookup_fields and compare-and-swaps in Redis.
+    """
+    if not bot_id or not identity_id:
+        return False
+    identity = get_verified_identity(session_id)
     if not identity:
-        return
-    identity["patient_id"] = str(patient_id) if patient_id not in (None, "") else None
+        return False
+    if str(identity.get("bot_id") or "") != str(bot_id):
+        return False
+    if str(identity.get("identity_id") or "") != str(identity_id):
+        return False
+    updated = dict(identity)
+    updated["patient_id"] = str(patient_id) if patient_id not in (None, "") else None
     if customer_id not in (None, ""):
-        identity["customer_id"] = str(customer_id)
-    redis_set(session_id, VERIFIED_IDENTITY_KEY, identity)
+        updated["customer_id"] = str(customer_id)
+    return bool(
+        redis_hset_cas_identity(
+            session_id,
+            VERIFIED_IDENTITY_KEY,
+            str(identity_id),
+            updated,
+        )
+    )
 
 
 def credentials_match_verified_identity(

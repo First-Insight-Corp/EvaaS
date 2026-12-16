@@ -3836,11 +3836,19 @@ def get_customer_id_from_details(request):
                 customer_id = response_data.get('customerId')
                 # request.session[f'customer_id_{tab_id}'] = customer_id
                 redis_set(session_id, f'customer_id_{tab_id}', customer_id)
-                bind_verified_patient(
+                # CAS onto the identity that drove this lookup — never whatever
+                # is current after a concurrent OTP for another bot.
+                if not bind_verified_patient(
                     session_id,
                     response_data.get("patientNumber"),
                     customer_id,
-                )
+                    bot_id=bound.get("bot_id") or bot_id,
+                    identity_id=bound["identity_id"],
+                ):
+                    return JsonResponse(
+                        {"error": "OTP identity changed; verify again."},
+                        status=409,
+                    )
             except ValueError:
                 return JsonResponse({"error": "Failed to parse JSON response."}, status=500)
             return JsonResponse(response_data)

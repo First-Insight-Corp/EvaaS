@@ -401,13 +401,15 @@ def send_otp_api(request, session_id) -> JsonResponse:
         "recipientPhone": phone_number if is_sms else "",
     }
     
+    account_id = str(vendor_info.get("accountId") or vendor_info.get("account_id") or "")
     response = requests.post(
         f"{base_url}CB_SendOTP",
         json=payload,
         headers=get_headers(token),
-        params={"PracticeName": vendor_info['accountId']}
+        params={"PracticeName": account_id}
     )
-    # Record the single recipient this OTP was issued to.
+    # Record the single recipient this OTP was issued to — and the bot/account
+    # that issued it so validate cannot re-point the credential label.
     if response.status_code == 200:
         try:
             remember_otp_challenge(
@@ -416,6 +418,8 @@ def send_otp_api(request, session_id) -> JsonResponse:
                 email=email_id if is_email else "",
                 is_sms=is_sms,
                 is_email=is_email,
+                bot_id=bot_id,
+                account_id=account_id,
             )
         except ValueError as e:
             return JsonResponse({"error": str(e)}, status=400)
@@ -434,6 +438,12 @@ def validate_otp_api(request, session_id) -> JsonResponse:
     if not challenge:
         return JsonResponse(
             {"error": "No OTP challenge on record. Request a new code."},
+            status=403,
+        )
+    # OTP was issued for a specific bot/account — refuse path re-pointing.
+    if str(challenge.get("bot_id") or "") != str(bot_id):
+        return JsonResponse(
+            {"error": "OTP challenge is bound to a different practice bot."},
             status=403,
         )
     # Consume a guess slot atomically BEFORE CB_ValidateOTP so parallel requests
@@ -456,10 +466,18 @@ def validate_otp_api(request, session_id) -> JsonResponse:
     
     if not vendor_info:
         return JsonResponse({"error": "Vendor not found."}, status=400)
+
+    account_id = str(vendor_info.get("accountId") or vendor_info.get("account_id") or "")
+    if not account_id or str(challenge.get("account_id") or "") != account_id:
+        return JsonResponse(
+            {"error": "OTP challenge is bound to a different account."},
+            status=403,
+        )
     
     token = get_practice_token(session_id, practice, request)
 
     # Validate only against the single channel the code was sent to.
+    # PracticeName must be the account recorded at send time (not a re-pointed label).
     payload = {
         "userOTP": data['otp'],
         "sessionId": session_id,
@@ -473,7 +491,7 @@ def validate_otp_api(request, session_id) -> JsonResponse:
         f"{base_url}CB_ValidateOTP",
         json=payload,
         headers=get_headers(token),
-        params={"PracticeName": vendor_info['accountId']}
+        params={"PracticeName": account_id}
     )
     show_custom_message("Function call completed : validate_otp_api")
     if otp_response_is_success(response.text):
@@ -489,14 +507,13 @@ def validate_otp_api(request, session_id) -> JsonResponse:
                 {"error": "OTP challenge expired. Request a new code."},
                 status=403,
             )
-        account_id = vendor_info.get("accountId") or vendor_info.get("account_id") or ""
         try:
             store_otp_verified_identity(
                 session_id,
                 practice,
                 data,
                 bot_id=bot_id,
-                account_id=str(account_id),
+                account_id=account_id,
                 challenge=live,
             )
         except ValueError as e:

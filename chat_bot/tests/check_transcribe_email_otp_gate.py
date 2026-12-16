@@ -67,10 +67,23 @@ class _FakeRedis:
 
 
 fake = _FakeRedis()
+
+
+def _cas(session_id, key, expected_identity_id, new_value, expire_seconds=3600):  # type: ignore[no-untyped-def]
+    cur = fake.get(session_id, key)
+    if not isinstance(cur, dict):
+        return False
+    if str(cur.get("identity_id") or "") != str(expected_identity_id):
+        return False
+    fake.set(session_id, key, new_value, expire_seconds)
+    return True
+
+
 stub = ModuleType("chat_bot.redis_session")
 stub.redis_set = fake.set  # type: ignore[attr-defined]
 stub.redis_get = fake.get  # type: ignore[attr-defined]
 stub.redis_delete = fake.delete  # type: ignore[attr-defined]
+stub.redis_hset_cas_identity = _cas  # type: ignore[attr-defined]
 sys.modules["chat_bot.redis_session"] = stub
 sys.modules.setdefault("chat_bot.redis_client", ModuleType("chat_bot.redis_client"))
 django_mod = ModuleType("django")
