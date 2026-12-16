@@ -27,6 +27,8 @@ assert "MAX_DOWNLOAD_SECONDS" in limits
 assert "time.monotonic()" in limits
 assert "transcript_rate_limited" in limits
 assert "timeout=(FETCH_CONNECT_TIMEOUT_SECONDS, FETCH_READ_TIMEOUT_SECONDS)" in limits
+assert "decode_content = False" in limits
+assert "response.raw.read" in limits
 
 src = (ROOT / "transcribe" / "transcribe.py").read_text(
     encoding="utf-8", errors="replace"

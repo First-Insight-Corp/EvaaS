@@ -73,7 +73,12 @@ def validate_public_https_url(url: str) -> Optional[str]:
 
 
 def download_limited(url: str) -> bytes:
-    """Stream-download url with per-read timeout, overall deadline, and size cap."""
+    """Stream-download url with per-read timeout, overall deadline, and size cap.
+
+    Untrusted hosts can advertise Content-Encoding bombs. Disable urllib3/requests
+    auto-decoding so application size caps apply to wire bytes (CVE-2025-66471 /
+    CVE-2025-66418). Prefer a patched urllib3 (>=2.6.0) as well.
+    """
     err = validate_public_https_url(url)
     if err:
         raise ValueError(err)
@@ -86,6 +91,14 @@ def download_limited(url: str) -> bytes:
     ) as response:
         if response.status_code != 200:
             raise ValueError("Failed to download audio file.")
+        # Reject transport compression on attacker-controlled URLs — decoding
+        # would happen before download_limited can enforce MAX_DOWNLOAD_BYTES.
+        encoding = (response.headers.get("Content-Encoding") or "").strip()
+        if encoding and encoding.lower() not in ("identity",):
+            raise ValueError("Compressed audio downloads are not allowed.")
+        # Defense in depth if a proxy still injects encoding.
+        if getattr(response, "raw", None) is not None:
+            response.raw.decode_content = False
         cl = response.headers.get("Content-Length")
         if cl is not None:
             try:
@@ -95,11 +108,14 @@ def download_limited(url: str) -> bytes:
                 if "too large" in str(e):
                     raise
         buf = bytearray()
-        for chunk in response.iter_content(chunk_size=64 * 1024):
+        # iter_content(decode_unicode=False) still may decode content-encoding
+        # unless raw.decode_content is False; read via raw to be sure.
+        while True:
             if time.monotonic() > deadline:
                 raise ValueError("Audio download timed out.")
+            chunk = response.raw.read(64 * 1024)
             if not chunk:
-                continue
+                break
             buf.extend(chunk)
             if len(buf) > MAX_DOWNLOAD_BYTES:
                 raise ValueError("Audio file too large.")

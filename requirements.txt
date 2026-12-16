@@ -159,7 +159,7 @@ types-requests==2.32.0.20240712
 typing-inspect==0.9.0
 typing_extensions==4.12.2
 tzdata==2024.1
-urllib3==2.2.2
+urllib3==2.8.1
 uvicorn==0.30.6
 vine==5.1.0
 waitress==3.0.0
