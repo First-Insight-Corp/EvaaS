@@ -6,7 +6,10 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT.parents[0]))
 
-from chat_bot.Helper.audit_redact import redact_audit_body  # noqa: E402
+from chat_bot.Helper.audit_redact import (  # noqa: E402
+    _is_sensitive_key,
+    redact_audit_body,
+)
 
 sample = json.dumps(
     {
@@ -19,34 +22,109 @@ sample = json.dumps(
         "first_name": "Pat",
         "dob": "1990-01-01",
         "path": "/ok/practice/bot",
+        # App / MaximEyes spellings previously missed by exact denylist.
+        "PatientDob": "1985-05-05",
+        "MobileNumber": "5559876543",
+        "EmailId": "insured@clinic.test",
+        "FirstName": "Ada",
+        "LastName": "Lovelace",
+        "patient_number": "P-7788",
+        "patientNumber": "P-7799",
+        "insuredName": "Ada Lovelace",
+        "memberId": "MEM-42",
+        "wfmInsuranceId": "WFM-9",
+        "input": "My DOB is 01/02/1990 and phone 555-111-2222",
+        "message": "chat transcript with PHI",
+        "answer": "model answer with demographics",
+        "UserInfo": {"FirstName": "Pat", "Phone": "5550001111"},
+        "cardImage": "data:image/png;base64," + ("A" * 200),
+        "safe_flag": True,
     }
 )
 out = redact_audit_body(sample)
 assert out is not None
-assert "1234" not in out
-assert "9999" not in out
-assert "django-admin-secret" not in out
-assert "5551234567" not in out
-assert "patient@example.com" not in out
-assert "Pat" not in out
-assert "1990-01-01" not in out
-assert "[REDACTED]" in out
-assert "/ok/practice/bot" in out
+parsed = json.loads(out)
 
-raw = 'Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.aaa.bbb otp=4242'
+
+def _values(obj):
+    if isinstance(obj, dict):
+        for v in obj.values():
+            yield from _values(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from _values(v)
+    else:
+        yield obj
+
+
+value_blob = " ".join(str(v) for v in _values(parsed))
+for leaked in (
+    "1234",
+    "9999",
+    "django-admin-secret",
+    "5551234567",
+    "patient@example.com",
+    "1990-01-01",
+    "1985-05-05",
+    "5559876543",
+    "insured@clinic.test",
+    "Ada",
+    "Lovelace",
+    "P-7788",
+    "P-7799",
+    "MEM-42",
+    "WFM-9",
+    "chat transcript",
+    "model answer",
+    "5550001111",
+    "AAAA",
+):
+    assert leaked not in value_blob, f"FAIL: audit value still contains {leaked!r}"
+assert parsed.get("first_name") == "[REDACTED]"
+assert parsed.get("path") == "/ok/practice/bot"
+assert parsed.get("safe_flag") is True
+assert parsed.get("PatientDob") == "[REDACTED]"
+assert parsed.get("MobileNumber") == "[REDACTED]"
+assert parsed.get("EmailId") == "[REDACTED]"
+assert parsed.get("input") == "[REDACTED]"
+assert parsed.get("message") == "[REDACTED]"
+assert parsed.get("UserInfo") == "[REDACTED]"
+assert parsed.get("cardImage") == "[REDACTED]"
+assert "[REDACTED]" in out
+
+raw = (
+    "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.aaa.bbb "
+    "otp=4242 email=victim@example.com phone=555-444-3333 "
+    "data:image/jpeg;base64," + ("B" * 150)
+)
 scrubbed = redact_audit_body(raw)
 assert scrubbed is not None
 assert "eyJ" not in scrubbed
 assert "4242" not in scrubbed
+assert "victim@example.com" not in scrubbed
+assert "555-444-3333" not in scrubbed
+assert "BBBB" not in scrubbed
 
 assert redact_audit_body("<!DOCTYPE html><html>secret-page</html>") == "[omitted html response]"
+
+# Substring / variant keys must match, not only exact denylist entries.
+assert _is_sensitive_key("patient_phone_number")
+assert _is_sensitive_key("CB_PatientDob")
+assert _is_sensitive_key("insurance_card_image")
+assert not _is_sensitive_key("path")
+assert not _is_sensitive_key("locationName")
+assert not _is_sensitive_key("safe_flag")
+
+src = (ROOT / "Helper" / "audit_redact.py").read_text(encoding="utf-8", errors="replace")
+assert "_SENSITIVE_KEY_FRAGMENTS" in src
+assert "_DATA_URI_IMAGE_RE" in src or "data:image" in src
+assert "_is_sensitive_key" in src
 
 mw = (ROOT / "middleware.py").read_text(encoding="utf-8", errors="replace")
 assert "redact_audit_body" in mw
 assert "request.body.decode" in mw
-# Must not send undecoded raw body straight into the audit payload.
 assert "RequestParameters\": (\n                    request.body.decode" not in mw.replace(
     "\r\n", "\n"
 )
 assert "redact_audit_body(raw_request)" in mw or "redact_audit_body(" in mw
-print("OK: audit middleware redacts tokens, OTPs, passwords, and PHI")
+print("OK: audit middleware redacts tokens, OTPs, passwords, PHI fields, free text, and blobs")
