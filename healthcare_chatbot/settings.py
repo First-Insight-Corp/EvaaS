@@ -176,8 +176,12 @@ SESSION_COOKIE_AGE = 60 * 60  # 4 minutes for testing
 SESSION_EXPIRE_AT_BROWSER_CLOSE = False
 
 # CSRF Settings
-CSRF_COOKIE_SAMESITE = 'None'
+# Lax: cross-site POSTs from embed/clinic pages do not carry the CSRF cookie,
+# so a trusted Origin alone cannot satisfy Django's CSRF check on /admin/.
+CSRF_COOKIE_SAMESITE = "Lax"
 CSRF_COOKIE_SECURE = True
+# Widget/clinic script must not read the CSRF cookie (Bearer APIs do not need it).
+CSRF_COOKIE_HTTPONLY = True
 
 # CORS — never pair allow-all origins with credentials. That lets any site read
 # cookie-authenticated responses (including /admin/ staff pages) when a staff
@@ -195,11 +199,14 @@ if not CORS_ALLOWED_ORIGINS:
     CORS_ALLOWED_ORIGINS = [
         o for o in CHATBOT_FRAME_ANCESTORS if o.startswith(("http://", "https://"))
     ]
+# CSRF trusted origins are explicit only — never fall back to CORS or
+# frame-ancestors. Origins trusted to embed the widget must not count as
+# same-site for CSRF on privileged endpoints (Django admin).
 CSRF_TRUSTED_ORIGINS = [
     o.strip()
     for o in os.getenv("CSRF_TRUSTED_ORIGINS", "").split(",")
     if o.strip()
-] or list(CORS_ALLOWED_ORIGINS)
+]
 # Do not attach Access-Control-Allow-* to Django admin (or other non-API HTML).
 CORS_URLS_REGEX = r"^/(?!admin(?:/|$)).*"
 
