@@ -4015,107 +4015,143 @@ def get_customer_id_from_details(request):
 @permission_classes([IsAuthenticated])
 def get_customer_id_from_details_for_evaas(request):    
     print('Inside get_customer_id_from_details function')
-    if request.method == "POST":    
-        session_id = get_visitor_id_from_request(request)
-        print("Visitor ID from token: get_customer_id_from_details_for_evaas", session_id) 
-        
-        data = json.loads(request.body.decode('utf-8'))
-        first_name = data.get('first_name', '')
-        last_name = data.get('last_name', '')
-        middle_name = data.get('middle_name', '')
-        dob = data.get('dob') or None
-        phone_number = data.get('phone_number', '')
-        email = data.get('email', '')
-        tab_id = data.get('tab_id', '')
-
-        path = data.get('path', '')
-        practice = path.split('/')[-2]
-        token = get_welcomeform_token(practice, request, session_id)
-        bot_id = path.split('/')[-1]
-        practice_person_type = data.get('practice_person_type', '') 
-        practice_business_id = data.get('practiceBusinessId')
-
-        try:
-            practice_business_id = int(practice_business_id) if practice_business_id else None
-        except ValueError:
-            practice_business_id = None
-
-        print("practiceBusinessId from bot:", practice_business_id)
-
-        # # Validate practice in dictionary
-        # if practice not in practices_dictionary:
-        #     return JsonResponse({"error": "Practice not found in practices_dictionary"}, status=400)
-
-        # practice_name = None
-        # for val in practices_dictionary[f'{practice}']:
-        #     if val["vendorName"] == "WelcomeformAPI":
-        #         practice_name = val["accountId"]
-        #         break
-
-        headers = {
-            'Content-Type': 'application/json',
-            'Authorization': f'bearer {token}'
-        }
-        
-        payload = {
-            "firstName": first_name,
-            "lastName": last_name,
-            "middleName": middle_name,
-            "dob": dob,
-            "phone": phone_number,
-            "email": email,
-            #"SessionID": session_id
-            "PRACTICE_PERSON_TYPE": practice_person_type,
-            "botShortGuid": bot_id,
-            "practiceBusinessId": practice_business_id
-        }
-        
-        # print('CB_GetCustomerIdFromDetails request is: %s', json.dumps(payload))
-
-        # url = f"{base_url}api/Home/CB_GetCustomerIdFromDetails"
-        url = f"{base_url}api/Users/CB_CreateOrGetCustomer"
-        # url = "https://welcomeformchatbotapi.maximeyes.com/api/Home/CB_GetCustomerIdFromDetails"
-        from chat_bot.Helper.parent_assertion import (
-            verify_parent_assertion,
-            user_guid_from_claims,
-            bind_verified_bot_user,
-        )
-
-        # Only a parent-signed assertion may bind BotUserGuid. Demographics from the
-        # browser are not proof of identity and must not unlock chat history.
-        assertion = (
-            data.get("parent_assertion")
-            or data.get("assertion")
-            or request.headers.get("X-Evaa-User-Assertion")
-            or ""
-        )
-        claims = verify_parent_assertion(assertion)
-        verified_guid = user_guid_from_claims(claims) if claims else None
-        if verified_guid:
-            bind_verified_bot_user(session_id, verified_guid)
-
-        try:
-            response = requests.post(url, headers=headers, json=payload, params={'practiceName': practice})
-            response.raise_for_status()
-            try:
-                response_data = dict(response.json())
-                # Do NOT bind response_data['userGuid'] from client-asserted demographics.
-                if verified_guid:
-                    response_data["identityBound"] = True
-                else:
-                    response_data["identityBound"] = False
-                    # Demographics are not proof of identity — do not leak userGuid
-                    # to a guest who only guessed name/email/phone.
-                    for key in ("userGuid", "user_guid", "BotUserGuid", "botUserGuid"):
-                        response_data.pop(key, None)
-            except ValueError:
-                return JsonResponse({"error": "Failed to parse JSON response."}, status=500)
-            return JsonResponse(response_data)
-        except requests.exceptions.RequestException as e:
-            print(f"API call failed: {e}")
-            return JsonResponse({"error": f"Failed to connect to API: {str(e)}"}, status=500)
-    else:
+    if request.method != "POST":
         return JsonResponse({"error": "Invalid HTTP method. Use POST."}, status=405)
+
+    session_id = get_visitor_id_from_request(request)
+    print("Visitor ID from token: get_customer_id_from_details_for_evaas", session_id)
+
+    from chat_bot.Helper.chat_limits import create_customer_rate_limited
+    from chat_bot.Helper.parent_assertion import (
+        verify_parent_assertion,
+        user_guid_from_claims,
+        bind_verified_bot_user,
+    )
+    from chat_bot.Helper.verified_patient import (
+        bot_id_from_path,
+        get_otp_bound_lookup_fields,
+        get_verified_identity,
+    )
+
+    # Guest JWTs remint freely — throttle CreateOrGetCustomer by visitor + IP.
+    if create_customer_rate_limited(session_id, request=request):
+        return JsonResponse(
+            {"error": "Rate limit exceeded. Try again later."},
+            status=429,
+        )
+
+    data = json.loads(request.body.decode('utf-8'))
+    try:
+        path = _as_bot_path(data.get("path", ""))
+    except ValueError:
+        return JsonResponse({"error": "Invalid path"}, status=400)
+    if not path or "/" not in path:
+        return JsonResponse({"error": "Invalid path"}, status=400)
+
+    practice = path.split("/")[-2]
+    bot_id = bot_id_from_path(path) or path.split("/")[-1]
+
+    # Gate: parent-signed assertion OR OTP-verified identity. Anonymous guests
+    # must not create/lookup customers with practice credentials.
+    assertion = (
+        data.get("parent_assertion")
+        or data.get("assertion")
+        or request.headers.get("X-Evaa-User-Assertion")
+        or ""
+    )
+    claims = verify_parent_assertion(assertion)
+    verified_guid = user_guid_from_claims(claims) if claims else None
+    otp_identity = get_verified_identity(session_id)
+    otp_bound = get_otp_bound_lookup_fields(session_id, practice, bot_id=bot_id)
+
+    if not verified_guid and not otp_bound:
+        return JsonResponse(
+            {"error": "Verified parent assertion or OTP identity required."},
+            status=403,
+        )
+
+    if verified_guid:
+        bind_verified_bot_user(session_id, verified_guid)
+
+    # Prefer OTP-proved demographics when available; otherwise parent-authenticated
+    # client fields (still gated by assertion above).
+    if otp_bound:
+        first_name = otp_bound["first_name"]
+        last_name = otp_bound["last_name"]
+        middle_name = ""
+        dob = otp_bound["dob"]
+        phone_number = otp_bound["phone_number"]
+        email = otp_bound["email"]
+    else:
+        first_name = str(data.get("first_name", "") or "")[:100]
+        last_name = str(data.get("last_name", "") or "")[:100]
+        middle_name = str(data.get("middle_name", "") or "")[:100]
+        dob = data.get("dob") or None
+        if dob is not None:
+            dob = str(dob)[:32]
+        phone_number = str(data.get("phone_number", "") or "")[:32]
+        email = str(data.get("email", "") or "")[:254]
+        claim_email = (claims or {}).get("email") if claims else None
+        if claim_email:
+            email = str(claim_email)[:254]
+
+    practice_person_type = str(data.get("practice_person_type", "") or "")[:64]
+    practice_business_id = data.get("practiceBusinessId")
+    try:
+        practice_business_id = int(practice_business_id) if practice_business_id else None
+    except (TypeError, ValueError):
+        practice_business_id = None
+
+    token = get_welcomeform_token(practice, request, session_id)
+    if not token:
+        return JsonResponse({"error": "Practice authentication failed."}, status=403)
+
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"bearer {token}",
+    }
+    payload = {
+        "firstName": first_name,
+        "lastName": last_name,
+        "middleName": middle_name,
+        "dob": dob,
+        "phone": phone_number,
+        "email": email,
+        "PRACTICE_PERSON_TYPE": practice_person_type,
+        "botShortGuid": bot_id,
+        "practiceBusinessId": practice_business_id,
+    }
+    url = f"{base_url}api/Users/CB_CreateOrGetCustomer"
+
+    try:
+        response = requests.post(
+            url, headers=headers, json=payload, params={"practiceName": practice}
+        )
+        response.raise_for_status()
+        try:
+            upstream = dict(response.json())
+        except ValueError:
+            return JsonResponse({"error": "Failed to parse JSON response."}, status=500)
+
+        # Return only fields the widget needs — do not echo full upstream
+        # (role/existence oracle beyond practicePersonType for the welcome copy).
+        person_type = (
+            upstream.get("practicePersonType")
+            or practice_person_type
+            or "patient"
+        )
+        safe = {
+            "practicePersonType": person_type,
+            "identityBound": bool(verified_guid or otp_identity),
+        }
+        if verified_guid:
+            safe["userGuid"] = verified_guid
+        return JsonResponse(safe)
+    except requests.exceptions.RequestException as e:
+        error_logger.error(
+            "CB_CreateOrGetCustomer failed: %s", type(e).__name__, exc_info=True
+        )
+        return JsonResponse({"error": "Failed to connect to API"}, status=500)
 
 
 def log_error(e):

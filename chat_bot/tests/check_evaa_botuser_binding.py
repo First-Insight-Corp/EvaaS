@@ -14,10 +14,13 @@ if 'redis_set(session_id, f"BotUserGuid_{session_id}", botUserGuid)' in chunk:
     raise SystemExit("FAIL: still binds BotUserGuid from CreateOrGetCustomer response")
 if "bind_verified_bot_user" not in chunk or "verify_parent_assertion" not in chunk:
     raise SystemExit("FAIL: parent assertion binding missing")
-if 'response_data.pop(key, None)' not in chunk and "userGuid" not in chunk.split("identityBound")[-1][:800]:
-    # Unbound responses must scrub userGuid so guessed demographics cannot leak it.
-    if "response_data.pop" not in chunk:
-        raise SystemExit("FAIL: unbound response still may leak userGuid")
+# Anonymous guests must be refused before CreateOrGetCustomer.
+if "Verified parent assertion or OTP identity required" not in chunk:
+    raise SystemExit("FAIL: CreateOrGetCustomer missing identity gate")
+if "create_customer_rate_limited" not in chunk:
+    raise SystemExit("FAIL: CreateOrGetCustomer missing rate limit")
+if "return JsonResponse(response_data)" in chunk or "return JsonResponse(upstream)" in chunk:
+    raise SystemExit("FAIL: still returns full upstream CreateOrGetCustomer body")
 
 hist = views[views.find("def get_user_chat_history") : views.find("def get_user_chat_history") + 1200]
 if "get_bound_bot_user_guid" not in hist:
@@ -33,7 +36,5 @@ if "JWT_SECRET_KEY" in code:
     raise SystemExit("FAIL: parent assertion still falls back to JWT_SECRET_KEY")
 if "EVAA_PARENT_ASSERTION_SECRET" not in code:
     raise SystemExit("FAIL: dedicated parent assertion secret missing")
-if "response_data.pop" not in chunk:
-    raise SystemExit("FAIL: unbound response still may leak userGuid")
 
 print("OK: EVAA BotUserGuid requires parent-signed assertion")
