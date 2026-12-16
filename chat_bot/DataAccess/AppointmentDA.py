@@ -31,7 +31,7 @@ from chat_bot.Helper.verified_patient import (
     deny_unbound_patient,
     deny_unbound_customer,
     session_owns_patient,
-    otp_attempts_blocked,
+    reserve_otp_attempt,
     record_otp_failure,
     clear_otp_failures,
     otp_send_blocked,
@@ -424,10 +424,12 @@ def validate_otp_api(request, session_id) -> JsonResponse:
             {"error": "No OTP challenge on record. Request a new code."},
             status=403,
         )
-    # Lockouts key on challenge delivery recipients — not validate-body contacts
-    # or a freely minted visitor_id alone. Exhausted codes are retired immediately.
-    if otp_attempts_blocked(session_id, practice, challenge=challenge):
-        clear_otp_challenge(session_id)
+    # Consume a guess slot atomically BEFORE CB_ValidateOTP so parallel requests
+    # cannot all pass a read-only check and then spray guesses.
+    allowed, challenge = reserve_otp_attempt(
+        session_id, practice, challenge=challenge
+    )
+    if not allowed or not challenge:
         return JsonResponse(
             {"error": "Too many invalid OTP attempts. Try again later."},
             status=429,
@@ -462,25 +464,36 @@ def validate_otp_api(request, session_id) -> JsonResponse:
     )
     show_custom_message("Function call completed : validate_otp_api")
     if otp_response_is_success(response.text):
+        # Re-read live challenge — never bind from a stale pre-request snapshot.
+        live = get_otp_challenge(session_id)
+        if (
+            not live
+            or str(live.get("challenge_id") or "")
+            != str(challenge.get("challenge_id") or "")
+        ):
+            clear_otp_challenge(session_id)
+            return JsonResponse(
+                {"error": "OTP challenge expired. Request a new code."},
+                status=403,
+            )
         account_id = vendor_info.get("accountId") or vendor_info.get("account_id") or ""
         try:
-            # Check challenge recipients before clearing lockouts.
             store_otp_verified_identity(
                 session_id,
                 practice,
                 data,
                 bot_id=bot_id,
                 account_id=str(account_id),
-                challenge=challenge,
+                challenge=live,
             )
         except ValueError as e:
-            if record_otp_failure(session_id, practice, challenge=challenge):
+            if record_otp_failure(session_id, practice, challenge=live):
                 return JsonResponse(
                     {"error": "Too many invalid OTP attempts. Try again later."},
                     status=429,
                 )
             return JsonResponse({"error": str(e)}, status=403)
-        clear_otp_failures(session_id, practice, challenge=challenge)
+        clear_otp_failures(session_id, practice, challenge=live)
     else:
         if record_otp_failure(session_id, practice, challenge=challenge):
             return JsonResponse(
