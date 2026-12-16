@@ -10,6 +10,9 @@ MAX_AUDIT_BODY_CHARS = 8_000
 # Do not json.loads / walk bodies larger than this — unbounded nested strings
 # previously reached the regex chain at full length and stalled workers.
 MAX_AUDIT_PARSE_CHARS = 32_000
+# Bound container nesting so crafted deep JSON cannot RecursionError out of audit.
+MAX_AUDIT_DEPTH = 32
+_DEPTH_OMITTED = "[omitted: max depth]"
 
 _REDACTED = "[REDACTED]"
 
@@ -199,17 +202,21 @@ def _is_sensitive_key(key: Any) -> bool:
     return any(fragment in n for fragment in _SENSITIVE_KEY_FRAGMENTS)
 
 
-def _redact_obj(value: Any) -> Any:
+def _redact_obj(value: Any, depth: int = 0) -> Any:
+    if depth >= MAX_AUDIT_DEPTH:
+        return _DEPTH_OMITTED
     if isinstance(value, dict):
         out = {}
         for k, v in value.items():
             if _is_sensitive_key(k):
                 out[k] = _REDACTED
             else:
-                out[k] = _redact_obj(v)
+                out[k] = _redact_obj(v, depth + 1)
         return out
     if isinstance(value, list):
-        return [_redact_obj(v) for v in value]
+        return [_redact_obj(v, depth + 1) for v in value]
+    if isinstance(value, tuple):
+        return [_redact_obj(v, depth + 1) for v in value]
     if isinstance(value, str):
         # Always truncate before regex — nested JSON strings skipped the body cap.
         return _redact_raw_string(value, truncate=True)
@@ -229,28 +236,52 @@ def _redact_raw_string(text: str, *, truncate: bool = True) -> str:
     return text
 
 
-def redact_audit_body(body: Optional[str]) -> Optional[str]:
-    """Return a redacted string suitable for CB_InsertLogRequestAudit."""
-    if body is None:
-        return None
-    if not isinstance(body, str):
-        body = str(body)
-    stripped = body.strip()
-    if not stripped:
-        return body
-    # Avoid shipping full HTML chatbot pages into audit storage.
-    lower = stripped[:200].lower()
-    if lower.startswith("<!doctype html") or lower.startswith("<html"):
-        return "[omitted html response]"
-    # Oversized payloads: never json.loads / walk — truncate then regex once.
-    if len(stripped) > MAX_AUDIT_PARSE_CHARS:
-        return _redact_raw_string(stripped, truncate=True)
+def _safe_truncated_fallback(body: Any) -> str:
+    """Last-resort audit payload — must not raise."""
     try:
-        parsed = json.loads(stripped)
-    except (TypeError, ValueError, json.JSONDecodeError):
-        return _redact_raw_string(body, truncate=True)
-    redacted = _redact_obj(parsed)
-    out = json.dumps(redacted, ensure_ascii=False, default=str)
-    if len(out) > MAX_AUDIT_BODY_CHARS:
-        return out[:MAX_AUDIT_BODY_CHARS] + "...[truncated]"
-    return out
+        text = body if isinstance(body, str) else str(body)
+        if len(text) > MAX_AUDIT_BODY_CHARS:
+            return text[:MAX_AUDIT_BODY_CHARS] + "...[truncated]"
+        return text or "[omitted: redact failed]"
+    except Exception:
+        return "[omitted: redact failed]"
+
+
+def redact_audit_body(body: Optional[str]) -> Optional[str]:
+    """
+    Return a redacted string suitable for CB_InsertLogRequestAudit.
+
+    Never raises: RecursionError / unexpected errors fall back to truncated text
+    so send_audit_log still records the request (OTP / enum trails stay intact).
+    """
+    try:
+        if body is None:
+            return None
+        if not isinstance(body, str):
+            body = str(body)
+        stripped = body.strip()
+        if not stripped:
+            return body
+        # Avoid shipping full HTML chatbot pages into audit storage.
+        lower = stripped[:200].lower()
+        if lower.startswith("<!doctype html") or lower.startswith("<html"):
+            return "[omitted html response]"
+        # Oversized payloads: never json.loads / walk — truncate then regex once.
+        if len(stripped) > MAX_AUDIT_PARSE_CHARS:
+            return _redact_raw_string(stripped, truncate=True)
+        try:
+            parsed = json.loads(stripped)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return _redact_raw_string(body, truncate=True)
+        try:
+            redacted = _redact_obj(parsed, depth=0)
+            out = json.dumps(redacted, ensure_ascii=False, default=str)
+        except RecursionError:
+            return _redact_raw_string(body, truncate=True)
+        except Exception:
+            return _redact_raw_string(body, truncate=True)
+        if len(out) > MAX_AUDIT_BODY_CHARS:
+            return out[:MAX_AUDIT_BODY_CHARS] + "...[truncated]"
+        return out
+    except Exception:
+        return _safe_truncate_fallback(body)

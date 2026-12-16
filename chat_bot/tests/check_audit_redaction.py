@@ -110,6 +110,7 @@ assert redact_audit_body("<!DOCTYPE html><html>secret-page</html>") == "[omitted
 from chat_bot.Helper.audit_redact import (  # noqa: E402
     MAX_AUDIT_BODY_CHARS,
     MAX_AUDIT_PARSE_CHARS,
+    MAX_AUDIT_DEPTH,
 )
 
 # Nested JSON strings must truncate before regex (DoS via huge string values).
@@ -128,6 +129,22 @@ assert "truncate=True" in active_ar
 oversized = redact_audit_body('{"x":"' + ("b" * (MAX_AUDIT_PARSE_CHARS + 100)) + '"}')
 assert oversized is not None
 assert len(oversized) <= MAX_AUDIT_BODY_CHARS + 64
+
+# Deep nesting must not RecursionError (would drop the whole audit record).
+assert MAX_AUDIT_DEPTH <= 64
+deep = None
+for _ in range(MAX_AUDIT_DEPTH + 40):
+    deep = {"a": deep, "otp": "9999"}
+deep_out = redact_audit_body(json.dumps(deep))
+assert deep_out is not None, "FAIL: deep JSON must still produce an audit body"
+assert "9999" not in deep_out
+assert "RecursionError" not in deep_out
+# Walk must be depth-bounded in source (not only a bare try/except).
+assert "MAX_AUDIT_DEPTH" in active_ar
+assert "depth + 1" in active_ar or "depth+1" in active_ar.replace(" ", "")
+# Outer contract: redact_audit_body must catch RecursionError / Exception.
+assert "RecursionError" in active_ar
+assert "except Exception" in active_ar
 
 # Substring / variant keys must match, not only exact denylist entries.
 assert _is_sensitive_key("patient_phone_number")

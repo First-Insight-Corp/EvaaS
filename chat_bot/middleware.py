@@ -80,12 +80,19 @@ class RequestAuditMiddleware:
             except Exception:
                 raw_request = None
 
+            # redact_audit_body must not raise; still isolate so one bad body
+            # cannot skip the entire audit insert.
+            try:
+                request_parameters = redact_audit_body(raw_request)
+            except Exception:
+                request_parameters = "[omitted: redact failed]"
+
             payload = {
                 "IP": request.META.get("REMOTE_ADDR"),
                 "clientIP": client_ip,
                 "RequestDateTime": request_time.isoformat(),
                 "Request": request.path,
-                "RequestParameters": redact_audit_body(raw_request),
+                "RequestParameters": request_parameters,
                 "ResponseDateTime": datetime.utcnow().isoformat(),
                 "Response": response_body,
                 "ResponseCode": str(status_code),
