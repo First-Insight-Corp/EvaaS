@@ -38,7 +38,6 @@ get_appts = _fn(da, "get_patient_appointment_api")
 fail = False
 for body, label, needle in (
     (book, "book_appointment_api", "CB_ALLOW_APPOINTMENT_BOOKING"),
-    (book, "book_appointment_api reschedule", "CB_ALLOW_APPOINTMENT_RESCHEDULING"),
     (cancel, "cancel_appointment_api", "CB_ALLOW_APPOINTMENT_CANCELING"),
     (delete_ins, "delete_insurance_api", "CB_ACCEPT_INSURANCE_DETAILS"),
     (save_ins, "save_insurance_maximeyes_api", "CB_ACCEPT_INSURANCE_DETAILS"),
@@ -49,6 +48,43 @@ for body, label, needle in (
         fail = True
     else:
         print(f"OK: {label} checks {needle}")
+
+# Client isReschedule / IsAppointmentIsReschedule must not pick the feature flag.
+if "CB_ALLOW_APPOINTMENT_RESCHEDULING" in book and re.search(
+    r"feature_key\s*=\s*\([\s\S]*CB_ALLOW_APPOINTMENT_RESCHEDULING[\s\S]*isReschedule",
+    book,
+):
+    print("FAIL: book still selects RESCHEDULING from client isReschedule")
+    fail = True
+elif "if isReschedule" in book and "CB_ALLOW_APPOINTMENT_RESCHEDULING" in book[
+    : book.find("feature_forbidden_dict") + 80
+]:
+    # Gate call must be BOOKING-only before any isReschedule upstream use.
+    gate = book[book.find("feature_forbidden_dict") : book.find("feature_forbidden_dict") + 200]
+    if "CB_ALLOW_APPOINTMENT_RESCHEDULING" in gate:
+        print("FAIL: book feature_forbidden_dict still references RESCHEDULING")
+        fail = True
+    else:
+        print("OK: book feature gate is BOOKING-only")
+else:
+    gate = book[book.find("feature_forbidden_dict") : book.find("feature_forbidden_dict") + 250]
+    if "CB_ALLOW_APPOINTMENT_BOOKING" not in gate:
+        print("FAIL: book feature_forbidden_dict missing BOOKING")
+        fail = True
+    else:
+        print("OK: book feature gate is BOOKING-only")
+
+cancel_gate = cancel[
+    cancel.find("feature_forbidden_dict") : cancel.find("feature_forbidden_dict") + 250
+]
+if "CB_ALLOW_APPOINTMENT_CANCELING" not in cancel_gate:
+    print("FAIL: cancel feature gate missing CANCELING")
+    fail = True
+elif "CB_ALLOW_APPOINTMENT_RESCHEDULING" in cancel_gate:
+    print("FAIL: cancel still selects RESCHEDULING from client flag")
+    fail = True
+else:
+    print("OK: cancel feature gate is CANCELING-only")
 
 for name, needle in (
     ("get_optical_order_status_ui", "CB_ALLOW_OPTICAL_ORDER_CHECKS"),

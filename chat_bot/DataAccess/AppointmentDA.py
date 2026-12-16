@@ -91,20 +91,16 @@ def book_appointment_api(request, session_id, path: str) -> Dict[str, Any]:
 
     from chat_bot.Helper.supported_features import (
         CB_ALLOW_APPOINTMENT_BOOKING,
-        CB_ALLOW_APPOINTMENT_RESCHEDULING,
         feature_forbidden_dict,
     )
 
     # Server-side OTP gate: never trust request demographics/contacts for the schedule write.
     bot_id = bot_id_from_path(path or data.get("path", ""))
-    feature_key = (
-        CB_ALLOW_APPOINTMENT_RESCHEDULING
-        if isReschedule
-        else CB_ALLOW_APPOINTMENT_BOOKING
-    )
+    # Creating a slot always requires booking — never trust client isReschedule to
+    # swap in CB_ALLOW_APPOINTMENT_RESCHEDULING when booking is disabled.
     denied_feature = feature_forbidden_dict(
         session_id,
-        feature_key,
+        CB_ALLOW_APPOINTMENT_BOOKING,
         bot_id=bot_id,
         customer_id=data.get("customer_id", "0"),
     )
@@ -662,19 +658,15 @@ def cancel_appointment_api(request, session_id) -> Dict[str, Any]:
     practice = path.split("/")[-2] if "/" in path else ""
     from chat_bot.Helper.supported_features import (
         CB_ALLOW_APPOINTMENT_CANCELING,
-        CB_ALLOW_APPOINTMENT_RESCHEDULING,
         feature_forbidden_dict,
     )
 
     bot_id = bot_id_from_path(path)
-    feature_key = (
-        CB_ALLOW_APPOINTMENT_RESCHEDULING
-        if data.get("IsAppointmentIsReschedule")
-        else CB_ALLOW_APPOINTMENT_CANCELING
-    )
+    # Cancel always requires canceling — never trust client IsAppointmentIsReschedule
+    # to swap in CB_ALLOW_APPOINTMENT_RESCHEDULING when cancel is disabled.
     denied_feature = feature_forbidden_dict(
         session_id,
-        feature_key,
+        CB_ALLOW_APPOINTMENT_CANCELING,
         bot_id=bot_id,
         customer_id=data.get("customer_id", "0"),
     )
