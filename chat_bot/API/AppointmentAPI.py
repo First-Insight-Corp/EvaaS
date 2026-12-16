@@ -124,8 +124,24 @@ def book_appointment_ui(request, data):
     log_event(path, "Function call : book_appointment_ui", 2755, session_id)
     data = json.loads(request.body.decode('utf-8'))
     locationName = str(data.get('selected_location_name', ''))
+
+    # Client JS OTP is not enough — require server-side OTP identity for this bot.
+    from chat_bot.Helper.verified_patient import (
+        bot_id_from_path,
+        get_otp_bound_lookup_fields,
+    )
+    practice = path.split("/")[-2] if path else ""
+    if not get_otp_bound_lookup_fields(
+        session_id, practice, bot_id=bot_id_from_path(path)
+    ):
+        return JsonResponse({"error": "OTP verification required."}, status=403)
     
     response = book_appointment_api(request, session_id, path)
+    if response.get("forbidden"):
+        return JsonResponse(
+            {"error": response.get("error") or "OTP verification required."},
+            status=403,
+        )
     update_chat_history_api(request, session_id, path, response['usermessage'], response['customer_id'], data.get('chat_source', ''),phone_number,locationName)
     usermessage2 = "Do you need further Assistance? (Yes/No)"
     update_chat_history_api(request, session_id, path, usermessage2, response['customer_id'], data.get('chat_source', ''),phone_number,locationName)

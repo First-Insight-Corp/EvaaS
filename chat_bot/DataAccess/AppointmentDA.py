@@ -37,6 +37,7 @@ from chat_bot.Helper.verified_patient import (
     otp_send_blocked,
     record_otp_send,
     bot_id_from_path,
+    get_otp_bound_lookup_fields,
     _norm_phone,
     _norm_email,
 )
@@ -88,18 +89,30 @@ def book_appointment_api(request, session_id, path: str) -> Dict[str, Any]:
     IsNewPatient = data.get('isNewPatient', '')
     if(IsNewPatient):
         strIsNewPatient = "True"
-    
+
+    # Server-side OTP gate: never trust request demographics/contacts for the schedule write.
+    bot_id = bot_id_from_path(path or data.get("path", ""))
+    bound = get_otp_bound_lookup_fields(session_id, practice, bot_id=bot_id)
+    if not bound:
+        return {
+            "response": "OTP verification required.",
+            "error": "OTP verification required.",
+            "customer_id": data.get("customer_id", "0"),
+            "feedback_initiated": 0,
+            "usermessage": "OTP verification required before booking.",
+            "forbidden": True,
+        }
 
     # Do not print appointment_data / request body — contains patient demographics (PHI).
     appointment_data = {
         "OpenSlotId": str(data.get('open_slot_id', '')),
         "ApptDate": str(data.get('from_date', '')),
         "ReasonId": str(data.get('reason_id', '')),
-        "FirstName": str(data.get('first_name', '')),
-        "LastName": str(data.get('last_name', '')),
-        "PatientDob": str(data.get('dob', '')),
-        "MobileNumber": str(data.get('phone_number', '')),
-        "EmailId": str(data.get('email_id', '')),
+        "FirstName": str(bound["first_name"]),
+        "LastName": str(bound["last_name"]),
+        "PatientDob": str(bound["dob"]),
+        "MobileNumber": str(bound["phone_number"]),
+        "EmailId": str(bound["email"]),
         "SessionID": str(session_id),
         "resourceId": str(data.get('resourceId', '')),
         "locationId": str(data.get('location_selected', '')),
@@ -115,10 +128,10 @@ def book_appointment_api(request, session_id, path: str) -> Dict[str, Any]:
         
         if isReschedule:
             usermessage = (
-                f"Appointment Rescheduled successfully for \n Name: {data['first_name']} {data['last_name']} !!\n"
-                f"Date of Birth: {data['dob']}\n"
-                f"Phone Number: {data['phone_number']}\n"
-                f"Email: {data['email_id']}\n"
+                f"Appointment Rescheduled successfully for \n Name: {bound['first_name']} {bound['last_name']} !!\n"
+                f"Date of Birth: {bound['dob']}\n"
+                f"Phone Number: {bound['phone_number']}\n"
+                f"Email: {bound['email']}\n"
                 f"Location: {data['selected_location_name']}\n"
                 f"Provider: {data['selected_provider_pame']}\n"
                 f"Reason: {data['selected_reason_name']}\n"
@@ -129,10 +142,10 @@ def book_appointment_api(request, session_id, path: str) -> Dict[str, Any]:
             )
         else:
             usermessage = (
-                f"Appointment booked successfully for \n Name: {data['first_name']} {data['last_name']} !!\n"
-                f"Date of Birth: {data['dob']}\n"
-                f"Phone Number: {data['phone_number']}\n"
-                f"Email: {data['email_id']}\n"
+                f"Appointment booked successfully for \n Name: {bound['first_name']} {bound['last_name']} !!\n"
+                f"Date of Birth: {bound['dob']}\n"
+                f"Phone Number: {bound['phone_number']}\n"
+                f"Email: {bound['email']}\n"
                 f"Location: {data['selected_location_name']}\n"
                 f"Provider: {data['selected_provider_pame']}\n"
                 f"Reason: {data['selected_reason_name']}\n"
@@ -149,9 +162,9 @@ def book_appointment_api(request, session_id, path: str) -> Dict[str, Any]:
             practice_token = get_practice_token(practice, request)
             customer_id = get_Customer_id(
                 request, practice_token,
-                data['first_name'], data['last_name'],
-                data['dob'], data['phone_number'],
-                data['email_id']
+                bound['first_name'], bound['last_name'],
+                bound['dob'], bound['phone_number'],
+                bound['email']
             )
         error_logger.error(f"Book appt succesfull :: {response}", exc_info=True)
         return {
