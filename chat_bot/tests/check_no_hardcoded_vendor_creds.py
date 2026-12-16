@@ -132,12 +132,29 @@ for rel in (
             "WELCOMEFORM_VENDOR_PASSWORD",
             "WELCOMEFORM_VENDOR_ID",
             "WELCOMEFORM_ACCOUNT_ID",
+            "AZURE_OPENAI_API_KEY",
+            "OPENAI_API_KEY",
+            "GROQ_API_KEY",
         ):
             if re.search(
                 rf'{name}\s*=\s*os\.getenv\(\s*["\']{name}["\']\s*,\s*["\'][^"\']+["\']',
                 text,
             ):
                 print(f"FAIL: {rel} sets a non-empty default for {name}")
+                FAIL = True
+        # Unlabeled hex key leftovers (e.g. commented Azure OpenAI keys) must not remain.
+        if re.search(r"(?m)^\s*#\s*[0-9a-fA-F]{32}\s*$", text):
+            print(f"FAIL: {rel} still contains a commented hex API-key literal")
+            FAIL = True
+        for name in (
+            "AZURE_OPENAI_API_KEY",
+            "OPENAI_API_KEY",
+            "GROQ_API_KEY",
+            "GOOGLE_API_KEY",
+            "HELICONE_API_KEY",
+        ):
+            if f'os.getenv("{name}"' not in text and f"os.getenv('{name}'" not in text:
+                print(f"FAIL: {rel} does not load {name} from the environment")
                 FAIL = True
     if rel.endswith("settings.py"):
         if "os.getenv(\"SCOUT_KEY\")" not in text and "os.getenv('SCOUT_KEY')" not in text:

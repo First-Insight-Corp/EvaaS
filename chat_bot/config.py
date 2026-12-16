@@ -36,8 +36,7 @@ OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY", "")
 HELICONE_API_KEY = os.getenv("HELICONE_API_KEY", "")
 
-
-# d897557ea2e54ef1854d3d75c305a674
+# Provider keys must come from env only — never leave key literals in comments.
 
 #base_url = 'https://welcomeformchatbotapi.maximeyes.com/'
 base_url = 'https://qawelcomeformaskevaa.maximeyes.com/'
