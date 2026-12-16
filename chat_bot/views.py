@@ -402,10 +402,12 @@ def get_auth_maximEyes_credentials(session_id, path, request):
 #############################################################################################################
 
 def end_chat(session_id,request):
-    # Drop OTP-verified ownership so a later user on this browser cannot keep PHI access.
+    # Drop OTP / EVAA bindings so a later user on this browser cannot keep PHI access.
     from chat_bot.Helper.verified_patient import clear_verified_identity
+    from chat_bot.Helper.parent_assertion import clear_verified_bot_user
 
     clear_verified_identity(session_id)
+    clear_verified_bot_user(session_id)
 
     try:
         del request.session[f"step{session_id}"]
@@ -1384,10 +1386,12 @@ def reset_chat_session(request):
     try:
         if request.method == "POST":
             from chat_bot.Helper.verified_patient import clear_verified_identity
+            from chat_bot.Helper.parent_assertion import clear_verified_bot_user
 
-            # Guest JWT visitor_id survives Django session.flush — clear OTP state explicitly.
+            # Guest JWT visitor_id survives Django session.flush — clear OTP / EVAA state.
             visitor_id = get_visitor_id_from_request(request, default_id="")
             clear_verified_identity(visitor_id)
+            clear_verified_bot_user(visitor_id)
 
             # Clear existing session data
             request.session.flush()
@@ -2975,9 +2979,11 @@ def mark_session_complete(request, session_guid, path, ip_address="", geo_locati
 
         try:
             from chat_bot.Helper.verified_patient import clear_verified_identity
+            from chat_bot.Helper.parent_assertion import clear_verified_bot_user
 
-            # End-of-chat must drop OTP ownership — guest JWT survives in shared browsers.
+            # End-of-chat must drop OTP / EVAA ownership — guest JWT survives in shared browsers.
             clear_verified_identity(session_id)
+            clear_verified_bot_user(session_id)
             redis_delete(session_id, f"history_{session_id}")
             redis_delete(session_id, f"step{session_id}")
             redis_delete(session_id, f"step_{session_id}")

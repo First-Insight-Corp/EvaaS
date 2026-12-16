@@ -2,12 +2,17 @@
 from __future__ import annotations
 
 import os
+import time
 from typing import Any, Optional
 
-from chat_bot.redis_session import redis_get, redis_set
+from chat_bot.redis_session import redis_delete, redis_get, redis_set
 
 VERIFIED_FLAG_KEY = "BotUserGuid_verified_{session_id}"
 GUID_KEY = "BotUserGuid_{session_id}"
+# Single record with absolute age — Redis hash TTL alone is refreshed by any write.
+BINDING_KEY = "BotUserGuid_binding_{session_id}"
+# Shared kiosk / family PC: chat-history access must not outlive the visit.
+BOT_USER_BINDING_MAX_AGE_SECONDS = 30 * 60
 
 
 def _secret() -> str:
@@ -46,17 +51,69 @@ def user_guid_from_claims(claims: dict[str, Any]) -> Optional[str]:
     return None
 
 
+def clear_verified_bot_user(session_id: Optional[str]) -> None:
+    """End parent-assertion BotUserGuid ownership (reset / end-chat / expiry)."""
+    if not session_id:
+        return
+    sid = str(session_id)
+    redis_delete(sid, BINDING_KEY.format(session_id=sid))
+    # Drop legacy flag/guid keys from older bindings.
+    redis_delete(sid, VERIFIED_FLAG_KEY.format(session_id=sid))
+    redis_delete(sid, GUID_KEY.format(session_id=sid))
+
+
 def bind_verified_bot_user(session_id: str, user_guid: str) -> None:
-    redis_set(session_id, GUID_KEY.format(session_id=session_id), user_guid)
-    redis_set(session_id, VERIFIED_FLAG_KEY.format(session_id=session_id), True)
+    """Bind BotUserGuid with an absolute verified_at (not Redis TTL alone)."""
+    if not session_id or not user_guid:
+        return
+    sid = str(session_id)
+    redis_set(
+        sid,
+        BINDING_KEY.format(session_id=sid),
+        {
+            "user_guid": str(user_guid),
+            "verified_at": time.time(),
+        },
+    )
+    # Remove legacy keys so stale True flags cannot outlive the new binding.
+    redis_delete(sid, VERIFIED_FLAG_KEY.format(session_id=sid))
+    redis_delete(sid, GUID_KEY.format(session_id=sid))
 
 
 def session_has_verified_bot_user(session_id: str) -> bool:
-    return bool(redis_get(session_id, VERIFIED_FLAG_KEY.format(session_id=session_id)))
+    return get_bound_bot_user_guid(session_id) is not None
 
 
 def get_bound_bot_user_guid(session_id: str) -> Optional[str]:
-    if not session_has_verified_bot_user(session_id):
+    """
+    Return the parent-verified BotUserGuid only while within absolute max age.
+
+    Legacy bindings without verified_at (or plain True flags) are cleared and
+    denied — Redis session TTL must not keep PHI chat history open for the next
+    person on the same browser.
+    """
+    if not session_id:
         return None
-    guid = redis_get(session_id, GUID_KEY.format(session_id=session_id))
-    return str(guid) if guid else None
+    sid = str(session_id)
+    binding = redis_get(sid, BINDING_KEY.format(session_id=sid))
+    if isinstance(binding, dict):
+        try:
+            verified_at = float(binding.get("verified_at") or 0)
+        except (TypeError, ValueError):
+            verified_at = 0.0
+        guid = binding.get("user_guid") or binding.get("BotUserGuid")
+        if (
+            verified_at > 0
+            and guid
+            and (time.time() - verified_at) <= BOT_USER_BINDING_MAX_AGE_SECONDS
+        ):
+            return str(guid)
+        clear_verified_bot_user(sid)
+        return None
+
+    # Legacy two-key binding had no absolute lifetime — do not trust it.
+    if redis_get(sid, VERIFIED_FLAG_KEY.format(session_id=sid)) or redis_get(
+        sid, GUID_KEY.format(session_id=sid)
+    ):
+        clear_verified_bot_user(sid)
+    return None

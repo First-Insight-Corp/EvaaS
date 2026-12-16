@@ -36,5 +36,9 @@ if "JWT_SECRET_KEY" in code:
     raise SystemExit("FAIL: parent assertion still falls back to JWT_SECRET_KEY")
 if "EVAA_PARENT_ASSERTION_SECRET" not in code:
     raise SystemExit("FAIL: dedicated parent assertion secret missing")
+if "BOT_USER_BINDING_MAX_AGE_SECONDS" not in code or "verified_at" not in code:
+    raise SystemExit("FAIL: BotUserGuid binding missing absolute lifetime")
+if "clear_verified_bot_user" not in code:
+    raise SystemExit("FAIL: clear_verified_bot_user missing")
 
 print("OK: EVAA BotUserGuid requires parent-signed assertion")
