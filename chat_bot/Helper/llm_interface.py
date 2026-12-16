@@ -209,9 +209,17 @@ class LLMInterface:
             
             
 
+            from chat_bot.Helper.chat_limits import (
+                MAX_EVAA_LLM_MAX_RETRIES,
+                MAX_EVAA_LLM_TIMEOUT_SECONDS,
+            )
+
+            # Default SDK timeout is 600s with 2 retries — guests can pin workers for minutes.
             self.openaiclient = OpenAI(
             api_key=OPENAI_API_KEY,
-            base_url="https://oai.helicone.ai/v1",  
+            base_url="https://oai.helicone.ai/v1",
+            timeout=MAX_EVAA_LLM_TIMEOUT_SECONDS,
+            max_retries=MAX_EVAA_LLM_MAX_RETRIES,
             default_headers= {  
                 "Helicone-Auth": f"Bearer {HELICONE_API_KEY}",
             }
@@ -223,6 +231,8 @@ class LLMInterface:
                 api_key=self.AZURE_OPENAI_API_KEY,
                 api_version="2024-12-01-preview",
                 # api_version="2024-08-01-preview",
+                timeout=MAX_EVAA_LLM_TIMEOUT_SECONDS,
+                max_retries=MAX_EVAA_LLM_MAX_RETRIES,
 
                 base_url="https://oai.helicone.ai/openai/deployments/gpt-4o",
                 default_headers={
@@ -507,6 +517,8 @@ class LLMInterface:
         # messages = [{"role": "system", "content": system_prompt}] + [context]
         messages = [{"role": "system", "content": system_prompt}]
 
+        from chat_bot.Helper.chat_limits import MAX_EVAA_CONTEXTUAL_QUERY_TOKENS
+
         if self.flag_for_llm == "AZURE-OPENAI":
             print(f"Azure OpenAI at Work !!!!!!!")
             response = self.azureclient.chat.completions.create(
@@ -514,7 +526,8 @@ class LLMInterface:
                     model="gpt-4o",
                     messages=messages,
                     # functions=functions,
-                    temperature=0,  
+                    temperature=0,
+                    max_tokens=MAX_EVAA_CONTEXTUAL_QUERY_TOKENS,
                     # function_call="auto",
                     # response_format = response_format,
                     extra_headers={
@@ -544,6 +557,7 @@ class LLMInterface:
                 model="gpt-4o",
                 # model="gpt-4o-mini",
                 temperature=0,
+                max_tokens=MAX_EVAA_CONTEXTUAL_QUERY_TOKENS,
                 extra_headers={
                             "Helicone-Auth": f"Bearer {self.HELICONE_API_KEY}",
                             "Helicone-Property-Session_id": session_id, # Example 1
@@ -627,6 +641,7 @@ class LLMInterface:
                 )
 
                 messages = [{"role": "system", "content": decision_prompt}]
+                from chat_bot.Helper.chat_limits import MAX_EVAA_FORMAT_ANSWER_TOKENS
 
                 if self.flag_for_llm == "AZURE-OPENAI":
                     print(f"Azure OpenAI at Work !!!!!!!")
@@ -634,6 +649,7 @@ class LLMInterface:
                                     # model="gpt-35-turbo",
                                     model="gpt-4o",
                                     messages=messages,
+                                    max_tokens=MAX_EVAA_FORMAT_ANSWER_TOKENS,
                                     # functions=functions,
                                     # temperature=0.5,  
                                     # function_call="auto",
@@ -666,6 +682,7 @@ class LLMInterface:
                         model="gpt-4o",
                         # model="gpt-4o-mini",
                         temperature=0.8,
+                        max_tokens=MAX_EVAA_FORMAT_ANSWER_TOKENS,
                         extra_headers={
                         "Helicone-Auth": f"Bearer {self.HELICONE_API_KEY}",
                         "Helicone-Property-Session_id": session_id, # Example 1
@@ -880,6 +897,8 @@ class LLMInterface:
             else:
                 response_format = self.response_format_for_nonevaa
 
+            from chat_bot.Helper.chat_limits import MAX_EVAA_OUTPUT_TOKENS
+
             if self.flag_for_llm == 'AZURE-OPENAI':
                 print(f"Azure OpenAI at Work !!!!!!!")
                 response = self.azureclient.chat.completions.create(
@@ -888,6 +907,7 @@ class LLMInterface:
                     # model="gpt-4o",
                     messages=messages,
                     response_format = response_format,
+                    max_tokens=MAX_EVAA_OUTPUT_TOKENS,
                     extra_headers={
                         "Helicone-Auth": f"Bearer {self.HELICONE_API_KEY}",
                         "Helicone-Property-Session_id": session_id, # Example 1
@@ -916,6 +936,7 @@ class LLMInterface:
                     model="gpt-4o",
                     response_format= response_format,
                     temperature=0.8,
+                    max_tokens=MAX_EVAA_OUTPUT_TOKENS,
                     extra_headers={
                         "Helicone-Auth": f"Bearer {self.HELICONE_API_KEY}",
                         "Helicone-Property-Session_id": session_id, # Example 1
