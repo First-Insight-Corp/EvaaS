@@ -12,12 +12,12 @@ Transport: Streamable HTTP. The MCP endpoint is served at:
 Run it:
     python mcp_server.py
 
-Configure via environment variables (optional):
+Configure via environment variables:
     MCP_HOST         bind address   (default "0.0.0.0")
     MCP_PORT         port           (default "8001")
-    MCP_AUTH_TOKEN   shared secret  -- if set, every request must send
-                     ``Authorization: Bearer <token>``. If unset, the server
-                     runs WITHOUT authentication (a loud warning is logged).
+    MCP_AUTH_TOKEN   required shared secret -- every request must send
+                     ``Authorization: Bearer <token>``. The process exits if
+                     this is unset so the server never listens open.
 
 A remote agent connects with any MCP client pointed at the URL above, sends the
 bearer token, and calls the ``ask_eyecare_kb`` tool.
@@ -28,6 +28,8 @@ import sys
 import time
 import hmac
 import logging
+import threading
+from collections import defaultdict, deque
 from logging.handlers import RotatingFileHandler
 from typing import Optional
 
@@ -68,6 +70,40 @@ from langchain_core.messages import AIMessage
 from starlette.responses import JSONResponse
 
 AUTH_TOKEN = os.getenv("MCP_AUTH_TOKEN", "").strip()
+
+# Bound paid gpt-4o / Pinecone work even for authenticated callers.
+MAX_QUERY_CHARS = 4000
+MAX_HISTORY_TURNS = 20
+MAX_HISTORY_CHARS = 8000
+MAX_ASKS_PER_MINUTE = 20
+_ASK_RATE_WINDOW_SECONDS = 60
+_ask_timestamps: dict[str, deque] = defaultdict(deque)
+_ask_rate_lock = threading.Lock()
+
+
+def require_mcp_auth_token(token: Optional[str] = None) -> str:
+    """Refuse to start unless a non-empty MCP_AUTH_TOKEN is configured."""
+    value = (AUTH_TOKEN if token is None else token) or ""
+    value = value.strip()
+    if not value:
+        raise SystemExit(
+            "MCP_AUTH_TOKEN is required. Refusing to start an open MCP server "
+            "on the network. Set MCP_AUTH_TOKEN to a strong shared secret."
+        )
+    return value
+
+
+def _ask_rate_limited(bucket: str = "global") -> bool:
+    """True if this bucket has already used MAX_ASKS_PER_MINUTE in the window."""
+    now = time.monotonic()
+    with _ask_rate_lock:
+        q = _ask_timestamps[bucket]
+        while q and now - q[0] > _ASK_RATE_WINDOW_SECONDS:
+            q.popleft()
+        if len(q) >= MAX_ASKS_PER_MINUTE:
+            return True
+        q.append(now)
+        return False
 
 
 class BearerAuthMiddleware:
@@ -168,23 +204,50 @@ def ask_eyecare_kb(
     Returns:
         The agent's final natural-language answer.
     """
+    if _ask_rate_limited("ask_eyecare_kb"):
+        return (
+            "Rate limit exceeded for ask_eyecare_kb. "
+            "Try again shortly."
+        )
+
+    query = (query or "").strip()
+    if not query:
+        return "A non-empty query is required."
+    if len(query) > MAX_QUERY_CHARS:
+        query = query[:MAX_QUERY_CHARS]
+
+    history = list(conversation_history or [])[-MAX_HISTORY_TURNS:]
+    history_chars = 0
+    trimmed_history: list[dict] = []
+    for turn in history:
+        if not isinstance(turn, dict):
+            continue
+        role = turn.get("role", "user")
+        text = str(turn.get("content", "") or "")
+        if not text:
+            continue
+        remain = MAX_HISTORY_CHARS - history_chars
+        if remain <= 0:
+            break
+        if len(text) > remain:
+            text = text[:remain]
+        trimmed_history.append({"role": role, "content": text})
+        history_chars += len(text)
+
     start_time = time.perf_counter()
     logger.info(
-        "\n--- [MCP REQUEST] ---\nbot_id: %s\nquery: %s\nhistory_turns: %d",
+        "\n--- [MCP REQUEST] ---\nbot_id: %s\nquery_chars: %d\nhistory_turns: %d",
         bot_id or "default",
-        query,
-        len(conversation_history or []),
+        len(query),
+        len(trimmed_history),
     )
 
     if bot_id:
         set_active_namespace(bot_id)
 
     messages = []
-    for turn in conversation_history or []:
-        role = turn.get("role", "user")
-        text = turn.get("content", "")
-        if text:
-            messages.append({"role": role, "content": text})
+    for turn in trimmed_history:
+        messages.append({"role": turn["role"], "content": turn["content"]})
     messages.append({"role": "user", "content": query})
 
     try:
@@ -193,13 +256,13 @@ def ask_eyecare_kb(
     except Exception as exc:  # noqa: BLE001 - surface a clean message to callers
         elapsed = time.perf_counter() - start_time
         logger.exception("Agent invocation failed after %.2fs", elapsed)
-        return f"The knowledge base agent hit an error: {exc}"
+        return f"The knowledge base agent hit an error: {type(exc).__name__}"
 
     elapsed = time.perf_counter() - start_time
     logger.info(
-        "\n--- [MCP RESPONSE (%.2fs)] ---\n%s\n---------------------------",
+        "\n--- [MCP RESPONSE (%.2fs)] ---\nanswer_chars: %d\n---------------------------",
         elapsed,
-        answer,
+        len(answer or ""),
     )
     return answer
 
@@ -207,16 +270,10 @@ def ask_eyecare_kb(
 if __name__ == "__main__":
     import uvicorn
 
+    token = require_mcp_auth_token()
     app = mcp.streamable_http_app()
-
-    if AUTH_TOKEN:
-        app.add_middleware(BearerAuthMiddleware, token=AUTH_TOKEN)
-        logger.info("Bearer-token authentication is ENABLED.")
-    else:
-        logger.warning(
-            "MCP_AUTH_TOKEN is not set -- the server is running WITHOUT "
-            "authentication. Set MCP_AUTH_TOKEN to require a bearer token."
-        )
+    app.add_middleware(BearerAuthMiddleware, token=token)
+    logger.info("Bearer-token authentication is ENABLED (required).")
 
     logger.info(
         "Starting MCP server (streamable-http) on %s:%s%s",
