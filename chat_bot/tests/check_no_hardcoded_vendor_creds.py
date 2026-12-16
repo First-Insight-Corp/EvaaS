@@ -3,8 +3,12 @@
 Do not store digests of previously leaked secrets in this file: a weak shared
 vendor password is offline-crackable from those digests. Structural checks only.
 
-Removing secrets from HEAD is not enough — operators must rotate Welcomeform
-vendor passwords and practice-API bearer tokens after any git exposure.
+Removing secrets from HEAD is not enough. Operators must:
+1) rotate every historically exposed practice accountPassword / vendorPassword /
+   Welcomeform credential and practice-API bearer token (assume compromise);
+2) finish a git history scrub (git filter-repo --replace-text) for those literals
+   and any SHA-256 digests of them, then force-push all affected refs and ask
+   collaborators to re-clone — forks and old clones still hold the old objects.
 """
 from __future__ import annotations
 
@@ -18,12 +22,16 @@ FAIL = False
 # Long base64-ish bearer literals (Welcomeform practice tokens).
 _BEARER_LIT = re.compile(r"""['\"][A-Za-z0-9+/]{80,}={0,2}['\"]""")
 # Hardcoded Authenticate payload fields (must come from env / API lookup).
+# Include accountPassword — the incomplete history scrub left those literals in place.
 _HARDCODED_VENDOR_FIELD = re.compile(
     r"""["']vendor(?:Password|Id)["']\s*:\s*["'][^"']+["']"""
-    r"""|["']accountId["']\s*:\s*["'][^"']+["']"""
-    r"""|vendorPassword\s*=\s*["'][^"']+["']""",
+    r"""|["']account(?:Password|Id)["']\s*:\s*["'][^"']+["']"""
+    r"""|vendorPassword\s*=\s*["'][^"']+["']"""
+    r"""|accountPassword\s*=\s*["'][^"']+["']""",
     re.IGNORECASE,
 )
+# Unsalted SHA-256 hex digests of leaked secrets must never re-enter the tree.
+_FORBIDDEN_DIGEST_HEX = re.compile(r"""["'][0-9a-f]{64}["']""")
 # Scout APM agent key must come from env — never a string literal (incl. comments).
 _SCOUT_KEY_LIT = re.compile(
     r"""SCOUT_KEY\s*=\s*["'][^"']+["']""",
@@ -37,11 +45,26 @@ def _active_code(text: str) -> str:
     )
 
 
+def _scan_guard_file(text: str) -> None:
+    """This file must never reintroduce digests of historically leaked secrets."""
+    global FAIL
+    if re.search(r"\bhashlib\b", text) or re.search(
+        r"^_FORBIDDEN_DIGESTS\s*=", text, re.MULTILINE
+    ):
+        print("FAIL: check_no_hardcoded_vendor_creds.py must not store digests of leaked secrets")
+        FAIL = True
+        return
+    if _FORBIDDEN_DIGEST_HEX.search(text):
+        print("FAIL: check_no_hardcoded_vendor_creds.py contains a 64-char hex digest literal")
+        FAIL = True
+
+
 def _scan_text(rel: str, text: str, *, include_comments: bool = False) -> None:
     global FAIL
-    body = text if include_comments else _active_code(text)
     if rel.endswith("check_no_hardcoded_vendor_creds.py"):
+        _scan_guard_file(text)
         return
+    body = text if include_comments else _active_code(text)
     if _HARDCODED_VENDOR_FIELD.search(body):
         # Allow only getenv / match[...] indirection in rag_tool — not string literals.
         for line in body.splitlines():
@@ -85,11 +108,14 @@ for rel in (
         FAIL = True
         continue
     text = path.read_text(encoding="utf-8", errors="replace")
-    # settings.py + AppointmentDA: scan comments too (leaked keys often left commented).
+    # utils_main / AppointmentDA / settings: scan comments too — prior scrub left
+    # accountPassword literals inside commented practices_dictionary blocks.
     _scan_text(
         rel,
         text,
-        include_comments=rel.endswith(("AppointmentDA.py", "settings.py")),
+        include_comments=rel.endswith(
+            ("AppointmentDA.py", "settings.py", "utils_main.py")
+        ),
     )
     if rel.endswith("rag_tool.py"):
         for name in (
