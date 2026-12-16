@@ -1020,7 +1020,7 @@ def get_information(user_message, request, session_id, path):
 
             s = resp.content
             e = s.split('|')[0]
-            print(f"chat history updated from here ::::: {e}")
+            # Do not print assistant content — may include UserInfo / demographics (PHI).
             # update_chat_history(request, session_id, "assistant", resp.content)
             update_chat_history(request, session_id, "assistant", e)
         else:
@@ -1175,13 +1175,12 @@ def get_bot_theme(token , bot_id,chat_source_id,session_id):
 
         # Check if the request was successful
         if response.status_code == 200:
-            # Parse the response JSON if applicable
-            print("Response of Get appearance :::::::::::::::::::::::::::::::::::::::::::::::::::" ,response.json() )
+            # Do not print appearance payload — may include welcome/chat copy.
             return response.status_code , response.json()
         else:
             return response.status_code , response.reason
     except Exception as e :
-        log_session(f"Error in first get_bot_theme : {e}")
+        log_session(f"Error in first get_bot_theme : {type(e).__name__}")
 
 # Async version of get_bot_theme function using aiohttp
 # Uncomment the following code if you want to use the async version of get_bot_theme
@@ -1404,7 +1403,7 @@ def home_practice(request, env, base, id):
             
             
             status , chatbot_settings_obj = get_bot_theme(token , id , chat_source_id,session_id=None) 
-            print("chatbot_view here ::::::: ",chatbot_settings_obj)     
+            # Do not print chatbot_settings_obj — welcome/suggestion text can include PHI context.
             # print("Session Id is--------------------------------------------------------------------------------------------------",session_id)
             sendMessageColor = chatbot_settings_obj['sendMessageColor']
             userMessageBackColor = chatbot_settings_obj['userMessageBackColor']
@@ -1822,8 +1821,7 @@ def homeSessionApi(request):
             
             
             status , chatbot_settings_obj = get_bot_theme(token , website_id , chat_source_id,session_id) 
-            print("chatbot_view here ::::::: ",chatbot_settings_obj)     
-            print("Session Id is--------------------------------------------------------------------------------------------------",session_id)
+            # Do not print chatbot_settings_obj — welcome/suggestion text can include PHI context.
             sendMessageColor = chatbot_settings_obj['sendMessageColor']
             userMessageBackColor = chatbot_settings_obj['userMessageBackColor']
             chatbotHeaderColour = chatbot_settings_obj['chatbotHeaderColour']
@@ -2976,10 +2974,11 @@ def chatbot_view(request):
         # Slot 2 :
         try :
             chatbot_settings_obj = data.get("chatbot_settings_obj")
-            print(chatbot_settings_obj)
+            # Do not print chatbot_settings_obj (welcome/suggestion copy).
         except Exception as e:
-            error_logger.error(f"An error occurred: 3 {e}", exc_info=True)
-            print(f'Chatbot View slot 2 : {e}')
+            error_logger.error(
+                "Chatbot View slot 2: %s", type(e).__name__, exc_info=True
+            )
     
 
         tab_id = data.get('tab_id', '')  # Capture the tab_id from the request
@@ -3148,9 +3147,13 @@ def chatbot_view(request):
             # request.session[f'intent_{session_id}'] = intent
             redis_set(session_id, f'intent_{session_id}', intent)
 
-            print(f"User info part here ::::: {user_info_dict}")
+            # Do not print user_info_dict — names/DOB/phone/email (PHI).
         except Exception as e:
-            print(f"Got Exception here in chatbotviews new response 45:::: {e}")
+            error_logger.error(
+                "chatbot_view response parse error: %s",
+                type(e).__name__,
+                exc_info=True,
+            )
             intent = intent or "none"
             answer = answer if answer else response
         
@@ -3366,7 +3369,7 @@ def chatbot_view(request):
         )
        
         response=str(response)
-        print("response at 2210 :::::::::::::::::::::::::::::::",response)
+        # Do not print response/answer — chat text and demographics (PHI).
         try:
             # chat_sent(answer ,session_id , customer_id, chat_source)          ############ changes
             chat_sent(answer ,session_id , customer_id, chat_source,phone_number,input_token, output_token,CachedLocation)
@@ -3377,9 +3380,15 @@ def chatbot_view(request):
             api_event.clear()                           ############ changes
         
         except Exception as e :
-            print(f'last one error :: {e}')
-            error_logger.error(f"Error when pasing data to chat sent and cha history api ::: {e}", exc_info=True)
-            return JsonResponse({"response": f"history api calling :error is these {e}"})
+            error_logger.error(
+                "Error when passing data to chat_sent/chat_history_api: %s",
+                type(e).__name__,
+                exc_info=True,
+            )
+            return JsonResponse(
+                {"response": "history api calling failed"},
+                status=500,
+            )
         
         try:
             #delay log 2
@@ -3680,13 +3689,7 @@ def save_bot_chats(request):
         locationName = data.get('locationName', '')
         if locationName is not None and locationName.strip() != '':
             CachedLocation = locationName
-        print("&"*50)
-        print("message",message)
-        print("sessionId",session_id)
-        print("path",path)
-        print("chat_source",chat_source)
-
-        print("&"*50)
+        # Do not print message text — chat PHI.
 
         try:
             # history.append({
@@ -3700,12 +3703,12 @@ def save_bot_chats(request):
             history_thread = threading.Thread(target=chat_history_api, args=(path, token,request))
             history_thread.start()  # Start the thread for the chat history API call
             api_event.clear()                         ############ changes
-            print("::::::::::::: save_bot_chats is working fine ::::::::::::::")
             return JsonResponse({"response": "Chat saved successfuly"})
         except Exception as e :
-            print("::::::::::::: save_bot_chats is not working fine ::::::::::::::")
-            print(f'last one error :: {e}')
-            return JsonResponse({"response": f"history api calling :error is these {e}"})
+            error_logger.error(
+                "save_bot_chats failed: %s", type(e).__name__, exc_info=True
+            )
+            return JsonResponse({"response": "history api calling failed"}, status=500)
 
 # @csrf_protect
 @api_view(["POST"]) 
@@ -3737,13 +3740,7 @@ def save_user_chats(request):
         locationName = data.get('locationName', '')
         if locationName is not None and locationName.strip() != '':
             CachedLocation = locationName
-        print("&"*50)
-        print("message",message)
-        print("sessionId",session_id)
-        print("path",path)
-        print("chat_source",chat_source)
-
-        print("&"*50)
+        # Do not print message text — chat PHI.
 
         try:
             # history.append({
@@ -3757,12 +3754,12 @@ def save_user_chats(request):
             history_thread = threading.Thread(target=chat_history_api, args=(path, token,request))
             history_thread.start()  # Start the thread for the chat history API call
             api_event.clear()                         ############ changes
-            print("::::::::::::: save_user_chats is working fine ::::::::::::::")
             return JsonResponse({"response": "Chat saved successfuly"})
         except Exception as e :
-            print("::::::::::::: save_user_chats is not working fine ::::::::::::::")
-            print(f'last one error :: {e}')
-            return JsonResponse({"response": f"history api calling :error is these {e}"})
+            error_logger.error(
+                "save_user_chats failed: %s", type(e).__name__, exc_info=True
+            )
+            return JsonResponse({"response": "history api calling failed"}, status=500)
 
 # @csrf_protect
 # @csrf_exempt

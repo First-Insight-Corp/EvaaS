@@ -28,4 +28,22 @@ assert 'print("at 3266' not in cv
 
 gi = views[views.find("def get_information") : views.find("def get_information") + 3500]
 assert "LLM response in function call" not in gi
+
+# Leftover PHI stdout dumps cited after the earlier scrubbing commits.
+active_views = "\n".join(
+    line for line in views.splitlines() if not line.lstrip().startswith("#")
+)
+for needle in (
+    "chat history updated from here",
+    "Response of Get appearance",
+    "User info part here",
+    "response at 2210",
+    'print("message",message)',
+    'print("message", message)',
+    "print(chatbot_settings_obj)",
+    'print("chatbot_view here',
+):
+    assert needle not in active_views, f"FAIL: views.py still prints PHI via {needle!r}"
+
 print("OK: LLM paths no longer log raw model I/O / UserInfo to error logs")
+
