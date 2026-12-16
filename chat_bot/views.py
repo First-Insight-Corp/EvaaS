@@ -1030,9 +1030,12 @@ def get_information(user_message, request, session_id, path):
             response = resp
             update_chat_history(request, session_id, "assistant", resp)
 
-        rag_logger.info(f"RAG metadata passed to UI :::::::::::::::::::: {resp1}")
-        print(f"LLM response in function call :: {resp}")
-        print(f"LLM response in function call :: {resp1}")
+        # Do not log resp / resp1 / RAG payloads — may include UserInfo PHI.
+        rag_logger.info(
+            "RAG metadata ready for UI session=%s has_sources=%s",
+            session_id,
+            resp1 not in (None, "none", ""),
+        )
 
         
         # print("at 1922",response["answer"])
@@ -1043,8 +1046,9 @@ def get_information(user_message, request, session_id, path):
 
         
     except Exception as e:
-        print(f"LLM had some error and it is here :: {e}")
-        error_logger.error(f"get_information LLM error: {e}", exc_info=True)
+        error_logger.error(
+            "get_information LLM error: %s", type(e).__name__, exc_info=True
+        )
         if not resp:
             resp = response
 
@@ -1055,13 +1059,18 @@ def get_information(user_message, request, session_id, path):
         # request.session[f"token_values_{session_id}"] = token_values
         redis_set(session_id, f"token_values_{session_id}", token_values)
         
-        error_logger.error(f"OpenaAI Tokens Here in views : {token_values}", exc_info=True)
-
-        print(f"Token values we got here in views ::::::::: {token_values}")
-        print(f"Token values we got here in views ::::::::: {input_tokens}")
-        print(f"Token values we got here in views ::::::::: {output_tokens}")
+        error_logger.info(
+            "LLM tokens in views session=%s in=%s out=%s",
+            session_id,
+            input_tokens,
+            output_tokens,
+        )
     except Exception as e:
-        error_logger.error(f"Getting error when taking token in views: {e}", exc_info=True)
+        error_logger.error(
+            "Getting error when taking token in views: %s",
+            type(e).__name__,
+            exc_info=True,
+        )
 
     log_event(path, "Function call Completed : get_information", 1656, session_id)
     if is_evaa:
@@ -3065,12 +3074,18 @@ def chatbot_view(request):
             print(f"PATH gone here ---------------------------------------------------------------------------->>>>>{path}")
             print(f"Session ID in chatbot_view: 2 {session_id}")
             response, resp1= get_information(user_input, request, session_id, path)
-            
-            error_logger.error(f"Function call 2047 get_information: {response}", exc_info=True)
-            print(f"Response data :::: {response}")
+            # Never log raw get_information payloads (UserInfo / answer are PHI).
+            error_logger.info(
+                "get_information completed session=%s practice=%s",
+                session_id,
+                practice,
+            )
         except Exception as e:
-            error_logger.error(f"An error occurred: 4 {e}", exc_info=True)
-            print(f'Error in response generation ::: {e}')
+            error_logger.error(
+                "An error occurred in get_information: %s",
+                type(e).__name__,
+                exc_info=True,
+            )
         
         try:
             # response = json.loads(response)
@@ -3081,7 +3096,7 @@ def chatbot_view(request):
             if isEvaa:
                 print("EVAA is true here ::::::::::::::::::::::::::::::::::::")
                 response = json.loads(response)
-                print("at 3266 ::::::::::::::: ",response)
+                # Do not print UserInfo / answer — PHI in C:\logs copies.
                 intent = response["UserIntent"][0]
                 user_info_dict = response["UserInfo"]
                 answer = response["answer"]

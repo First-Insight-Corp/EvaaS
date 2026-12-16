@@ -820,7 +820,7 @@ class LLMInterface:
         user_message = redis_get(session_id, f'user_message_{session_id}')
 
         
-        print(f"Messages to LLM interface here :::::::::::::::::::::::::::::::::: ::::::::: :::: {user_message }")
+        # Do not print/log user_message — may contain patient name/DOB/phone/email.
         # content = self._get_relevant_context(messages[-1]["content"], request)
 
         # Generating contextual query using llm
@@ -937,9 +937,8 @@ class LLMInterface:
                 )
                 
         
-            # print(f"Openai AI response here :: {response}")
+            # Never log raw model output (UserInfo / answer text are PHI).
             answer = response.choices[0].message
-            error_logger.error(f"OpenaAI Response: {answer}", exc_info=True)
             end_time = time.perf_counter() 
 
             try:
@@ -954,10 +953,18 @@ class LLMInterface:
                     "output_tokens":output_tokens
                 }
                 
-                print(f"Tokens Json is here :::::: {token_values}")
-                error_logger.error(f"OpenaAI Tokens Here : {token_values}", exc_info=True)
+                error_logger.info(
+                    "LLM tokens session=%s in=%s out=%s",
+                    session_id,
+                    input_tokens,
+                    output_tokens,
+                )
             except Exception as e :
-                error_logger.error(f"Error in getting tokens in llm interface : {e}", exc_info=True)
+                error_logger.error(
+                    "Error in getting tokens in llm interface: %s",
+                    type(e).__name__,
+                    exc_info=True,
+                )
 
 
             total_time = end_time-start_time
@@ -969,7 +976,11 @@ class LLMInterface:
             elif self.rag_source.lower() == "chroma":
                 response1 = format_answer_chroma(user_message, answer.content, metadata , self.pinecone_bot)
 
-            error_logger.error(f"OpenAI response ::: {response1}", exc_info=True)
+            error_logger.info(
+                "LLM get_response completed session=%s product=%s",
+                session_id,
+                product,
+            )
             log_event(path, "Function call completed : get_response (file Name : llm_interface.py)", 129, session_id)
             # print(f"LLM Main response here  :::::::::::::::::::::::::::::::::::::::::::::::: {response}")
             # print(f"LLM interface formated response :::::::::::::::::::::::::::::::::::::::::::::::: {response1}")
@@ -1037,8 +1048,7 @@ class LLMInterface:
 
         try:
             ai_responses = [msg.content for msg in result["messages"] if isinstance(msg, AIMessage)][-1]
-            print(f"AI response :: {ai_responses}")
-            
+            # Do not print ai_responses — may include patient demographics / chat PHI.
             
             # response1 = {
             #     "Answer": ai_responses,
@@ -1056,8 +1066,9 @@ class LLMInterface:
             response1 = rag_tool_module.last_rag_metadata
             return ai_responses, response1, token_values
         except Exception as e:
-            print(f"Error in string handling :: {e}")
-            error_logger.error(f"Agent response parse failed: {e}", exc_info=True)
+            error_logger.error(
+                "Agent response parse failed: %s", type(e).__name__, exc_info=True
+            )
             return _fallback, None, _token_values
 
         # -------------------------------------------------------------------------------------------------------------
