@@ -515,8 +515,12 @@ OTP_RECIPIENT_IP_LIFETIME_TTL_SECONDS = 7 * 24 * 60 * 60  # 7 days
 # Back-compat alias (tests / older imports).
 OTP_RECIPIENT_LIFETIME_TTL_SECONDS = OTP_RECIPIENT_IP_LIFETIME_TTL_SECONDS
 # Recipient-only *daily* budget (no IP). Stops rotating-IP enumeration of a
-# short OTP. Caps out for at most one day — never a multi-year contact lockout.
+# short OTP within one day.
 MAX_OTP_RECIPIENT_FAILURES_GLOBAL = 40
+# Recipient-only *rolling* budget (no IP). Bounds total guesses against one
+# contact over days — not cleared on success, TTL is days (not ~10y).
+MAX_OTP_RECIPIENT_FAILURES_GLOBAL_ROLLING = 80
+OTP_RECIPIENT_GLOBAL_ROLLING_TTL_SECONDS = 7 * 24 * 60 * 60  # 7 days
 MAX_OTP_SENDS = 3
 OTP_SEND_WINDOW_SECONDS = 15 * 60
 # Per-recipient send cap across all IPs/sessions (stops code refill via IP rotation).
@@ -556,6 +560,10 @@ def _otp_recipient_ip_lifetime_key(challenge: dict[str, Any], client_ip: str) ->
 
 def _otp_recipient_global_daily_key(challenge: dict[str, Any]) -> str:
     return f"otp_fail_recipient_daily:{otp_recipient_key(challenge)}"
+
+
+def _otp_recipient_global_rolling_key(challenge: dict[str, Any]) -> str:
+    return f"otp_fail_recipient_rolling:{otp_recipient_key(challenge)}"
 
 
 def _otp_send_recipient_global_key(challenge: dict[str, Any]) -> str:
@@ -670,7 +678,11 @@ def _recipient_global_failures_at_cap(challenge: dict[str, Any]) -> bool:
     from django.core.cache import cache
 
     daily = int(cache.get(_otp_recipient_global_daily_key(challenge)) or 0)
-    return daily >= MAX_OTP_RECIPIENT_FAILURES_GLOBAL
+    rolling = int(cache.get(_otp_recipient_global_rolling_key(challenge)) or 0)
+    return (
+        daily >= MAX_OTP_RECIPIENT_FAILURES_GLOBAL
+        or rolling >= MAX_OTP_RECIPIENT_FAILURES_GLOBAL_ROLLING
+    )
 
 
 def otp_attempts_blocked(
@@ -709,9 +721,9 @@ def reserve_otp_attempt(
     """
     Atomically consume one guess slot before calling CB_ValidateOTP.
 
-    Budgets: per-code, per (recipient, IP), and recipient-only daily (blocks
-    IP-rotation enumeration of a short OTP without a multi-year contact lockout).
-    Per-IP rolling counters are not cleared on success. Returns (allowed, live).
+    Budgets: per-code, per (recipient, IP), recipient-only daily, and
+    recipient-only multi-day rolling (bounds slow enumeration across days/IPs).
+    Per-IP and recipient rolling counters are not cleared on success.
     """
     del practice
     if not challenge:
@@ -739,6 +751,10 @@ def reserve_otp_attempt(
         _otp_recipient_global_daily_key(live),
         OTP_RECIPIENT_FAILURE_TTL_SECONDS,
     )
+    global_rolling = _bump_counter(
+        _otp_recipient_global_rolling_key(live),
+        OTP_RECIPIENT_GLOBAL_ROLLING_TTL_SECONDS,
+    )
     code_count = _bump_counter(
         _otp_code_failure_key(session_id, live),
         OTP_RECIPIENT_FAILURE_TTL_SECONDS,
@@ -752,6 +768,7 @@ def reserve_otp_attempt(
         or daily_count > MAX_OTP_RECIPIENT_FAILURES
         or lifetime_count > MAX_OTP_RECIPIENT_FAILURES_LIFETIME
         or global_daily > MAX_OTP_RECIPIENT_FAILURES_GLOBAL
+        or global_rolling > MAX_OTP_RECIPIENT_FAILURES_GLOBAL_ROLLING
     ):
         clear_otp_challenge(session_id)
         return False, None
@@ -798,9 +815,10 @@ def clear_otp_failures(
     """
     Clear per-code / daily IP counters after a successful OTP.
 
-    Does not clear per-IP rolling budgets (same attacker IP stays limited).
-    Clears the recipient-global *daily* counter so a successful owner verify
-    recovers from cross-IP abuse within the day — never a decade lockout key.
+    Does not clear per-IP rolling or recipient-global multi-day rolling budgets
+    (slow enumeration across days must stay bounded even after a success).
+    Clears the recipient-global *daily* counter so an owner who verifies can
+    recover from same-day cross-IP noise.
     """
     from django.core.cache import cache
 
@@ -819,6 +837,7 @@ def clear_otp_failures(
             cache.delete(_otp_recipient_global_daily_key(challenge))
         except ValueError:
             pass
+        # Intentionally leave _otp_recipient_global_rolling_key intact.
 
 
 def otp_send_blocked(
