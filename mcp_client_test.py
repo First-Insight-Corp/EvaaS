@@ -31,7 +31,21 @@ sys.path.insert(0, _HERE)
 from dotenv import load_dotenv
 load_dotenv(os.path.join(_HERE, ".env"))
 
-SERVER_URL = "http://40.77.63.225:8102/mcp"
+# Prefer loopback + scheme from env — never hardcode a public HTTP endpoint.
+_MCP_HOST = os.getenv("MCP_HOST", "127.0.0.1").strip() or "127.0.0.1"
+_MCP_PORT = os.getenv("MCP_PORT", "8001").strip() or "8001"
+_MCP_SCHEME = os.getenv("MCP_URL_SCHEME", "").strip().lower()
+if not _MCP_SCHEME:
+    _MCP_SCHEME = (
+        "https"
+        if os.getenv("MCP_SSL_CERTFILE", "").strip()
+        and os.getenv("MCP_SSL_KEYFILE", "").strip()
+        else "http"
+    )
+SERVER_URL = os.getenv(
+    "MCP_SERVER_URL",
+    f"{_MCP_SCHEME}://{_MCP_HOST}:{_MCP_PORT}/mcp",
+).strip()
 AUTH_TOKEN = os.getenv("MCP_AUTH_TOKEN", "").strip()
 
 

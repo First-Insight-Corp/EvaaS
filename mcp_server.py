@@ -6,23 +6,29 @@ It wraps the existing LangGraph ReAct agent defined in
 ``chat_bot/agent/rag_agent.py`` (Gemini 2.5 Flash + Pinecone retrieval + bge
 reranking). No Django is involved -- the agent only needs a query string.
 
-Transport: Streamable HTTP. The MCP endpoint is served at:
-    http://<MCP_HOST>:<MCP_PORT>/mcp        (default 0.0.0.0:8001)
+Transport: Streamable HTTP(S). Defaults to loopback only so the bearer token
+is not exposed on the LAN. Non-loopback binds require TLS.
+
+    http://127.0.0.1:<MCP_PORT>/mcp          (default; local only)
+    https://<MCP_HOST>:<MCP_PORT>/mcp        (when MCP_SSL_* are set)
 
 Run it:
     python mcp_server.py
 
 Configure via environment variables:
-    MCP_HOST         bind address   (default "0.0.0.0")
-    MCP_PORT         port           (default "8001")
-    MCP_AUTH_TOKEN   required shared secret -- every request must send
-                     ``Authorization: Bearer <token>``. The process exits if
-                     this is unset so the server never listens open.
+    MCP_HOST           bind address (default "127.0.0.1" — not 0.0.0.0)
+    MCP_PORT           port         (default "8001")
+    MCP_AUTH_TOKEN     required shared secret (min 32 chars). Every request
+                       must send ``Authorization: Bearer <token>``.
+    MCP_SSL_CERTFILE   PEM cert for HTTPS (required with key for non-loopback)
+    MCP_SSL_KEYFILE    PEM key for HTTPS
 
 A remote agent connects with any MCP client pointed at the URL above, sends the
-bearer token, and calls the ``ask_eyecare_kb`` tool.
+bearer token, and calls the ``ask_eyecare_kb`` tool. Prefer a reverse proxy
+with TLS termination in front of this process for multi-host deployments.
 """
 
+import ipaddress
 import os
 import sys
 import time
@@ -31,7 +37,7 @@ import logging
 import threading
 from collections import defaultdict, deque
 from logging.handlers import RotatingFileHandler
-from typing import Optional
+from typing import Optional, Tuple
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -70,6 +76,8 @@ from langchain_core.messages import AIMessage
 from starlette.responses import JSONResponse
 
 AUTH_TOKEN = os.getenv("MCP_AUTH_TOKEN", "").strip()
+# Short static tokens are trivial to brute / leak; require a real secret.
+MIN_MCP_AUTH_TOKEN_CHARS = 32
 
 # Bound paid gpt-4o / Pinecone work even for authenticated callers.
 MAX_QUERY_CHARS = 4000
@@ -82,7 +90,7 @@ _ask_rate_lock = threading.Lock()
 
 
 def require_mcp_auth_token(token: Optional[str] = None) -> str:
-    """Refuse to start unless a non-empty MCP_AUTH_TOKEN is configured."""
+    """Refuse to start unless a strong MCP_AUTH_TOKEN is configured."""
     value = (AUTH_TOKEN if token is None else token) or ""
     value = value.strip()
     if not value:
@@ -90,7 +98,64 @@ def require_mcp_auth_token(token: Optional[str] = None) -> str:
             "MCP_AUTH_TOKEN is required. Refusing to start an open MCP server "
             "on the network. Set MCP_AUTH_TOKEN to a strong shared secret."
         )
+    if len(value) < MIN_MCP_AUTH_TOKEN_CHARS:
+        raise SystemExit(
+            f"MCP_AUTH_TOKEN must be at least {MIN_MCP_AUTH_TOKEN_CHARS} characters. "
+            "Refusing to start with a short shared secret."
+        )
     return value
+
+
+def _is_loopback_host(host: str) -> bool:
+    h = (host or "").strip().lower()
+    if h in ("127.0.0.1", "::1", "localhost"):
+        return True
+    try:
+        return bool(ipaddress.ip_address(h).is_loopback)
+    except ValueError:
+        return False
+
+
+def resolve_mcp_tls_files(
+    certfile: Optional[str] = None, keyfile: Optional[str] = None
+) -> Tuple[Optional[str], Optional[str]]:
+    cert = (certfile if certfile is not None else os.getenv("MCP_SSL_CERTFILE", "")).strip()
+    key = (keyfile if keyfile is not None else os.getenv("MCP_SSL_KEYFILE", "")).strip()
+    cert = cert or None
+    key = key or None
+    if bool(cert) ^ bool(key):
+        raise SystemExit(
+            "Both MCP_SSL_CERTFILE and MCP_SSL_KEYFILE are required together."
+        )
+    return cert, key
+
+
+def require_safe_mcp_bind(
+    host: str,
+    certfile: Optional[str] = None,
+    keyfile: Optional[str] = None,
+) -> Tuple[Optional[str], Optional[str]]:
+    """
+    Refuse plain-HTTP binds on all interfaces / LAN addresses.
+
+    Loopback may use HTTP for local agents. Anything else must use TLS so the
+    shared bearer token cannot be sniffed on the network path.
+    """
+    cert, key = resolve_mcp_tls_files(certfile, keyfile)
+    host = (host or "").strip() or "127.0.0.1"
+    if host in ("0.0.0.0", "::", "[::]"):
+        if not (cert and key):
+            raise SystemExit(
+                "Refusing to bind MCP on all interfaces without TLS. "
+                "Set MCP_HOST=127.0.0.1 for local-only access, or set "
+                "MCP_SSL_CERTFILE and MCP_SSL_KEYFILE for HTTPS."
+            )
+    elif not _is_loopback_host(host) and not (cert and key):
+        raise SystemExit(
+            f"Refusing to bind MCP on non-loopback host {host!r} without TLS. "
+            "Set MCP_SSL_CERTFILE and MCP_SSL_KEYFILE, or use MCP_HOST=127.0.0.1."
+        )
+    return cert, key
 
 
 def _ask_rate_limited(bucket: str = "global") -> bool:
@@ -157,7 +222,8 @@ mcp = FastMCP(
         "domain topics. It performs agentic retrieval (Pinecone + reranking) "
         "and returns a reasoned answer with any relevant resource links."
     ),
-    host=os.getenv("MCP_HOST", "0.0.0.0"),
+    # Default loopback — never advertise 0.0.0.0 so bearer tokens stay off the LAN.
+    host=os.getenv("MCP_HOST", "127.0.0.1"),
     port=int(os.getenv("MCP_PORT", "8001")),
 )
 
@@ -271,12 +337,32 @@ if __name__ == "__main__":
     import uvicorn
 
     token = require_mcp_auth_token()
+    ssl_certfile, ssl_keyfile = require_safe_mcp_bind(mcp.settings.host)
     app = mcp.streamable_http_app()
     app.add_middleware(BearerAuthMiddleware, token=token)
     logger.info("Bearer-token authentication is ENABLED (required).")
+    scheme = "https" if ssl_certfile else "http"
+    if scheme == "http":
+        logger.info(
+            "TLS disabled — listening on loopback only (%s). "
+            "Set MCP_SSL_CERTFILE/MCP_SSL_KEYFILE for remote HTTPS.",
+            mcp.settings.host,
+        )
+    else:
+        logger.info("TLS enabled via MCP_SSL_CERTFILE / MCP_SSL_KEYFILE.")
 
     logger.info(
-        "Starting MCP server (streamable-http) on %s:%s%s",
-        mcp.settings.host, mcp.settings.port, mcp.settings.streamable_http_path,
+        "Starting MCP server (streamable-%s) on %s://%s:%s%s",
+        scheme,
+        scheme,
+        mcp.settings.host,
+        mcp.settings.port,
+        mcp.settings.streamable_http_path,
     )
-    uvicorn.run(app, host=mcp.settings.host, port=mcp.settings.port)
+    uvicorn.run(
+        app,
+        host=mcp.settings.host,
+        port=mcp.settings.port,
+        ssl_certfile=ssl_certfile,
+        ssl_keyfile=ssl_keyfile,
+    )
