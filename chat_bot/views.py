@@ -125,12 +125,32 @@ api_event = threading.Event()
 
 llm = LLMInterface()
 
-l = []
+# Per-visitor CB_SaveChat queues. A process-global list let one practice's
+# background flush capture another practice's patient chat (cross-PHI).
+_chat_buffer_lock = threading.Lock()
+_chat_buffers: dict[str, list] = {}
 is_sent = False
 is_recieved = False
 
 
+def _enqueue_chat_log_item(session_id: str, item: dict) -> None:
+    sid = str(session_id or "").strip()
+    if not sid or not isinstance(item, dict):
+        return
+    item = dict(item)
+    item["sessionId"] = sid
+    item["moduleName"] = sid
+    with _chat_buffer_lock:
+        _chat_buffers.setdefault(sid, []).append(item)
 
+
+def _drain_chat_log_items(session_id: str) -> list:
+    """Atomically take only this visitor's queued messages."""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return []
+    with _chat_buffer_lock:
+        return _chat_buffers.pop(sid, [])
 
 
 def get_visitor_id_from_request(request, default_id="66af8813-cd41-4235-b9be-5712f6f96d6f"):
@@ -2478,21 +2498,24 @@ def chat_recieved(usermessage , sessionid , customer_id, chat_source,phone_numbe
         message = usermessage
         is_recieved = True
         is_sent = False
-        l.append({
-            "SenderType":"Patient",
-            "message":message,
-            "sessionId":sessionid,
-            "moduleName":sessionid,
-            "isSent":is_sent,
-            "isReceived":is_recieved,
-            # "customerId": str(customer_id) if customer_id!=None else  "0",
-            "customerId": str(customer_id),
-            "LastChatSource": chat_source,
-            "patientPhone":formatedPhoneNumb,
-            "locationName" : "Main Clinic",
-            "OrganizationGuid": "ORG-GUID-123",
-            "OrganizationName": "First Insight Trainers"
-        })
+        _enqueue_chat_log_item(
+            sessionid,
+            {
+                "SenderType": "Patient",
+                "message": message,
+                "sessionId": sessionid,
+                "moduleName": sessionid,
+                "isSent": is_sent,
+                "isReceived": is_recieved,
+                # "customerId": str(customer_id) if customer_id!=None else  "0",
+                "customerId": str(customer_id),
+                "LastChatSource": chat_source,
+                "patientPhone": formatedPhoneNumb,
+                "locationName": "Main Clinic",
+                "OrganizationGuid": "ORG-GUID-123",
+                "OrganizationName": "First Insight Trainers",
+            },
+        )
     
 
 
@@ -2515,27 +2538,30 @@ def chat_sent(response, sessionid, customer_id, chat_source,phone_number='', inp
 
         redis_set(sessionid, f"welcome_saved_{sessionid}", True)
 
-    l.append({
-        "SenderType":"Chatbot",
-        "message":message,
-        "sessionId":sessionid,
-        "moduleName":sessionid,
-        "isSent":is_sent,
-        "isReceived":is_recieved,
-        # "customerId": str(customer_id) if customer_id!=None else  "0",
-        "customerId": str(customer_id),
-        "LastChatSource": chat_source,
-        "LLM_TOKEN_IN": input_token,
-        "LLM_TOKEN_OUT": output_token,
-        "patientPhone":formatedPhoneNumb,
-        "isEmergency": isEmergency,
-        "locationName" : "Main Clinic",
-        "OrganizationGuid": "ORG-GUID-123",
-        "OrganizationName": "First Insight Trainers"
-    })
+    _enqueue_chat_log_item(
+        sessionid,
+        {
+            "SenderType": "Chatbot",
+            "message": message,
+            "sessionId": sessionid,
+            "moduleName": sessionid,
+            "isSent": is_sent,
+            "isReceived": is_recieved,
+            # "customerId": str(customer_id) if customer_id!=None else  "0",
+            "customerId": str(customer_id),
+            "LastChatSource": chat_source,
+            "LLM_TOKEN_IN": input_token,
+            "LLM_TOKEN_OUT": output_token,
+            "patientPhone": formatedPhoneNumb,
+            "isEmergency": isEmergency,
+            "locationName": "Main Clinic",
+            "OrganizationGuid": "ORG-GUID-123",
+            "OrganizationName": "First Insight Trainers",
+        },
+    )
 
 
-def chat_history_api(path_var , token,request):
+def chat_history_api(path_var, token, request, session_id=None):
 
     # The URL of the API you want to call
     # url = "https://aiassistant2.eyeclinic.ai:444/Chat" 
@@ -2549,13 +2575,18 @@ def chat_history_api(path_var , token,request):
                     "chatbotid" : bot_id
               }
 
-    # The list you want to send
-    data = copy.deepcopy(l)
+    # Drain only this visitor's queue — never a process-global shared list.
+    sessionIdVar = str(session_id or "").strip()
+    data = _drain_chat_log_items(sessionIdVar)
+    data = [
+        item
+        for item in data
+        if isinstance(item, dict) and str(item.get("sessionId") or "") == sessionIdVar
+    ]
     if not data:
-        print("CB_SaveChat skipped: no chat messages queued")
+        api_logger.info("CB_SaveChat skipped: no messages queued session=%s", sessionIdVar or "-")
         return
 
-    sessionIdVar = data[0].get("sessionId") or ""
     is_Evvas = bool(redis_get(sessionIdVar, f"is_Evvas_{sessionIdVar}", False))
     from chat_bot.Helper.parent_assertion import get_bound_bot_user_guid
     from chat_bot.Helper.verified_patient import (
@@ -2577,9 +2608,13 @@ def chat_history_api(path_var , token,request):
         item["patientPhone"] = attr["phone_number"]
         item["LLM_TOKEN_IN"] = int(item.get("LLM_TOKEN_IN") or 0)
         item["LLM_TOKEN_OUT"] = int(item.get("LLM_TOKEN_OUT") or 0)
-    l.clear()
     # Do not log chat payloads or Authorization headers (PHI / bearer tokens).
-    api_logger.info("chat_history_api(): saving %s messages bot_id=%s", len(data), bot_id)
+    api_logger.info(
+        "chat_history_api(): saving %s messages bot_id=%s session=%s",
+        len(data),
+        bot_id,
+        sessionIdVar,
+    )
     response = None
     try:
         response = requests.post(url, json=data, headers=headers, timeout=60)
@@ -3025,7 +3060,7 @@ def chatbot_view(request):
                     chat_sent(welcome_message, session_id, customer_id,chat_source,phone_number,0,0,CachedLocation,is_welcome=True)  # Send welcome message
                                         
                     # Use threading to handle chat_history_api asynchronously in the background
-                    history_thread = threading.Thread(target=chat_history_api, args=(path_var, token,request))
+                    history_thread = threading.Thread(target=chat_history_api, args=(path_var, token, request, session_id))
                     history_thread.start()  # Start the thread for the chat history API call
                     api_event.clear()
                     
@@ -3045,7 +3080,7 @@ def chatbot_view(request):
                 chat_recieved(user_input, session_id, customer_id, chat_source,phone_number,CachedLocation)  # Process the received chat
                 
                 # Optionally, you can start another thread here for chat history API call if needed
-                history_thread2 = threading.Thread(target=chat_history_api, args=(path_var, token,request))
+                history_thread2 = threading.Thread(target=chat_history_api, args=(path_var, token, request, session_id))
                 history_thread2.start()
                 api_event.clear()
 
@@ -3389,7 +3424,7 @@ def chatbot_view(request):
             chat_sent(answer ,session_id , customer_id, chat_source,phone_number,input_token, output_token,CachedLocation)
             # await chat_history_api(path_var , token)
             # asyncio.gather(chat_history_api(path_var, token))  
-            history_thread2 = threading.Thread(target=chat_history_api, args=(path_var, token,request))
+            history_thread2 = threading.Thread(target=chat_history_api, args=(path_var, token, request, session_id))
             history_thread2.start()
             api_event.clear()                           ############ changes
         
@@ -3458,7 +3493,7 @@ def process_intent(intent_key, custom_message, session_id, user_data, request, a
         else:
             chat_sent(user_data['answer'], session_id, customer_id, chat_source, phone_number)
 
-        history_thread = threading.Thread(target=chat_history_api, args=(path_var, token,request))
+        history_thread = threading.Thread(target=chat_history_api, args=(path_var, token, request, session_id))
         history_thread.start()
         api_event.clear()
 
@@ -3559,7 +3594,7 @@ def get_optical_order_status_ui(request):
                     update_chat_history(request, session_id, "assistant", resp)
                     practice_token = get_practice_token(session_id,practice, request)
                     chat_sent(resp , session_id , customer_id, chat_source,phone_number)
-                    history_thread = threading.Thread(target=chat_history_api, args=(path, practice_token,request))
+                    history_thread = threading.Thread(target=chat_history_api, args=(path, practice_token, request, session_id))
                     history_thread.start()  # Start the thread for the chat history API call
                     api_event.clear()
 
@@ -3585,7 +3620,7 @@ def get_optical_order_status_ui(request):
                 update_chat_history(request, session_id, "assistant", resp)
                 practice_token = get_practice_token(session_id, practice, request)
                 # chat_sent(resp , session_id , customer_id, chat_source)
-                history_thread = threading.Thread(target=chat_history_api, args=(path, practice_token,request))
+                history_thread = threading.Thread(target=chat_history_api, args=(path, practice_token, request, session_id))
                 history_thread.start()  # Start the thread for the chat history API call
                 api_event.clear()
                 return JsonResponse({"response": "No Optical order status data found for this user."})
@@ -3666,7 +3701,7 @@ def save_user_ratings(request):
         
         chat_recieved(user_feedback , session_id , customer_id, chat_source,phone_number)
         # chat_history_api(path, practice_token)
-        history_thread = threading.Thread(target=chat_history_api, args=(path, practice_token,request))
+        history_thread = threading.Thread(target=chat_history_api, args=(path, practice_token, request, session_id))
         history_thread.start()  # Start the thread for the chat history API call
         api_event.clear()
         
@@ -3715,7 +3750,7 @@ def save_bot_chats(request):
 
             chat_sent(message,session_id , customer_id, chat_source,phone_number,0,0,CachedLocation)          ############ changes
             # chat_history_api(path , token)  
-            history_thread = threading.Thread(target=chat_history_api, args=(path, token,request))
+            history_thread = threading.Thread(target=chat_history_api, args=(path, token, request, session_id))
             history_thread.start()  # Start the thread for the chat history API call
             api_event.clear()                         ############ changes
             return JsonResponse({"response": "Chat saved successfuly"})
@@ -3764,7 +3799,7 @@ def save_user_chats(request):
 
             chat_recieved(message,session_id , customer_id, chat_source,phone_number,CachedLocation)          ############ changes
             # chat_history_api(path , token)  
-            history_thread = threading.Thread(target=chat_history_api, args=(path, token,request))
+            history_thread = threading.Thread(target=chat_history_api, args=(path, token, request, session_id))
             history_thread.start()  # Start the thread for the chat history API call
             api_event.clear()                         ############ changes
             return JsonResponse({"response": "Chat saved successfuly"})
@@ -4130,7 +4165,7 @@ def history_update(request, practice, all_appointments_str, customer_id, session
             update_chat_history(request, session_id, "assistant", all_appointments_str )
             print('customer id is :::::::::::::::::::::::::::::: ', customer_id)
             chat_sent(all_appointments_str  , session_id , customer_id, chat_source,phone_number,0,0,'',IsEmergency)
-            history_thread = threading.Thread(target=chat_history_api, args=(path, practice_token,request))
+            history_thread = threading.Thread(target=chat_history_api, args=(path, practice_token, request, session_id))
             history_thread.start()  # Start the thread for the chat history API call
             api_event.clear()
 
@@ -4364,7 +4399,7 @@ def update_appointment_status(request):
                     update_chat_history(request, session_id, "assistant", result)
                     print('customer id is :::::::::::::::::::::::::::::: ', customer_id)
                     chat_sent(result , session_id , customer_id, chat_source,phone_number)
-                    history_thread = threading.Thread(target=chat_history_api, args=(path, practice_token,request))
+                    history_thread = threading.Thread(target=chat_history_api, args=(path, practice_token, request, session_id))
                     history_thread.start()  # Start the thread for the chat history API call
                     api_event.clear()
                 except Exception as e:
@@ -4375,7 +4410,7 @@ def update_appointment_status(request):
                     update_chat_history(request, session_id, "assistant", result1)
                     print('customer id is :::::::::::::::::::::::::::::: ', customer_id)
                     chat_sent(result1 , session_id , customer_id, chat_source,phone_number)
-                    history_thread = threading.Thread(target=chat_history_api, args=(path, practice_token,request))
+                    history_thread = threading.Thread(target=chat_history_api, args=(path, practice_token, request, session_id))
                     history_thread.start()  # Start the thread for the chat history API call
                     api_event.clear()
                 except Exception as e:

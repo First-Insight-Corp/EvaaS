@@ -110,6 +110,8 @@ assert vp.get_chat_logging_attribution(sid, practice, bot_id=bot) == {
     "customer_id": "0",
     "phone_number": "",
 }
+import time
+
 fake.set(
     sid,
     vp.VERIFIED_IDENTITY_KEY,
@@ -117,6 +119,8 @@ fake.set(
         "practice": practice,
         "bot_id": bot,
         "account_id": "acct",
+        "identity_id": "id-1",
+        "verified_at": time.time(),
         "phone": "5551234567",
         "email": "",
         "first_name": "a",

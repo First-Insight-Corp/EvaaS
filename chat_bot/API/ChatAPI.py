@@ -55,22 +55,25 @@ import threading
 
 api_event = threading.Event()
 
-l = []
-
 def update_chat_history_api(request, session_id, path, usermessage, customer_id, chat_source,phone_number='',locationName = 'Main Clinic'):
     
     try:
-        print(f'Got our session id here in chatapi 22========================================= {session_id}')
         update_chat_history(request, session_id, "assistant", usermessage)
         chat_sent(usermessage, session_id, customer_id, chat_source,phone_number,0,0,locationName)
         practice_token = get_practice_token(path.split('/')[-2], request)
         
-        history_thread = threading.Thread(target=chat_history_api, args=(path, practice_token, request))
+        history_thread = threading.Thread(
+            target=chat_history_api,
+            args=(path, practice_token, request, session_id),
+        )
         history_thread.start()  # Start the thread for the chat history API call
         api_event.clear()
 
         # chat_history_api(path, practice_token)
     except Exception as e:
-        error_logger.error(f"Error while updating chat in chat API file: {e}", exc_info=True)
-        print(f"An error occurred while updating chat history 1: {e}")
+        error_logger.error(
+            "Error while updating chat in chat API file: %s",
+            type(e).__name__,
+            exc_info=True,
+        )
 
