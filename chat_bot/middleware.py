@@ -5,6 +5,7 @@ from datetime import datetime
 from django.conf import settings
 
 from .config import base_url
+from .Helper.audit_redact import redact_audit_body
 
 
 class FrameAncestorsMiddleware:
@@ -45,14 +46,15 @@ class RequestAuditMiddleware:
             status_code = response.status_code
 
             try:
-                response_body = response.content.decode("utf-8")
+                # Never forward raw bodies — may hold JWTs, OTPs, PHI, admin passwords.
+                response_body = redact_audit_body(response.content.decode("utf-8"))
             except Exception:
                 response_body = None
 
         except Exception as ex:
             status_code = 500
-            error = str(ex)
-            response_body = traceback.format_exc()
+            error = redact_audit_body(str(ex)) or type(ex).__name__
+            response_body = redact_audit_body(traceback.format_exc())
             raise
 
         finally:
@@ -72,20 +74,22 @@ class RequestAuditMiddleware:
             if client_ip:
                 client_ip = client_ip.split(",")[0]
 
+            try:
+                raw_request = request.body.decode("utf-8") if request.body else None
+            except Exception:
+                raw_request = None
+
             payload = {
                 "IP": request.META.get("REMOTE_ADDR"),
                 "clientIP": client_ip,
                 "RequestDateTime": request_time.isoformat(),
                 "Request": request.path,
-                "RequestParameters": (
-                    request.body.decode("utf-8")
-                    if request.body else None
-                ),
+                "RequestParameters": redact_audit_body(raw_request),
                 "ResponseDateTime": datetime.utcnow().isoformat(),
                 "Response": response_body,
                 "ResponseCode": str(status_code),
                 "AccountID": request.META.get("HTTP_ACCOUNT_ID"),
-                "Error": error
+                "Error": error,
             }
 
             headers = {
@@ -104,4 +108,4 @@ class RequestAuditMiddleware:
             print("Audit Log API called | Status:", response.status_code)
 
         except Exception as e:
-            print("❌ Audit log API failed:", str(e))
+            print("Audit log API failed:", type(e).__name__)
