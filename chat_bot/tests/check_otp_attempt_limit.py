@@ -119,13 +119,17 @@ src = (ROOT / "DataAccess" / "AppointmentDA.py").read_text(encoding="utf-8", err
 send = src[src.find("def send_otp_api") : src.find("def validate_otp_api")]
 assert "otp_send_blocked" in send and "record_otp_send" in send
 
-val = src[src.find("def validate_otp_api") : src.find("def validate_otp_api") + 4200]
+val_start = src.find("def validate_otp_api")
+val_end = src.find("\ndef ", val_start + 1)
+val = src[val_start : val_end if val_end != -1 else val_start + 5000]
 assert "reserve_otp_attempt" in val
 assert "get_otp_challenge(session_id)" in val
-# Must reserve before CB_ValidateOTP
-assert val.find("reserve_otp_attempt") < val.find("CB_ValidateOTP")
+# Must reserve before the backend validate call (ignore comment mentions).
+reserve_idx = val.find("reserve_otp_attempt(")
+backend_idx = val.find('f"{base_url}CB_ValidateOTP"')
+assert reserve_idx != -1 and backend_idx != -1 and reserve_idx < backend_idx
 # Success path must re-read live challenge (not bind only the pre-call snapshot).
-assert "challenge=live" in val or "challenge = live" in val.replace(" ", "")
+assert "challenge=live" in val
 clear_idx = val.find("clear_otp_failures")
 store_idx = val.find("store_otp_verified_identity")
 assert store_idx != -1 and clear_idx != -1 and store_idx < clear_idx
