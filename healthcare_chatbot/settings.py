@@ -230,15 +230,26 @@ CORS_URLS_REGEX = r"^/(?!admin(?:/|$)).*"
 
 
 
+# rediss:// enables TLS; django-redis ignores a bare OPTIONS["SSL"] flag.
+# redis-py 5.x also defaults ssl_check_hostname=False — require hostname
+# checks via CONNECTION_POOL_KWARGS so MITM certs for other hosts fail.
+_REDIS_CACHE_HOST = os.getenv("REDIS_HOST", "DMTRedis.redis.cache.windows.net")
+_REDIS_CACHE_PORT = os.getenv("REDIS_PORT", "6380")
+_REDIS_CACHE_DB = os.getenv("REDIS_CACHE_DB", "10")
 CACHES = {
     "default": {
         "BACKEND": "django_redis.cache.RedisCache",
-        "LOCATION": "rediss://DMTRedis.redis.cache.windows.net:6380/10",
+        "LOCATION": (
+            f"rediss://{_REDIS_CACHE_HOST}:{_REDIS_CACHE_PORT}/{_REDIS_CACHE_DB}"
+        ),
         "OPTIONS": {
             "CLIENT_CLASS": "django_redis.client.DefaultClient",
             "PASSWORD": os.getenv("REDIS_PASSWORD", ""),
-            "SSL": True,
-        }
+            "CONNECTION_POOL_KWARGS": {
+                "ssl_cert_reqs": "required",
+                "ssl_check_hostname": True,
+            },
+        },
     }
 }
 
