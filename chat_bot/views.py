@@ -162,6 +162,23 @@ def get_visitor_id_from_request(request, default_id="66af8813-cd41-4235-b9be-571
         print(f"[JWT ERROR] {type(e).__name__}")
         log_session(f"[JWT ERROR] {type(e).__name__}")
         return default_id
+
+
+# Bot path segments must never be reflected raw into HTML (shared-widget XSS).
+_SAFE_BOT_PATH_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def _is_safe_bot_path_id(value) -> bool:
+    return bool(value) and bool(_SAFE_BOT_PATH_ID.fullmatch(str(value)))
+
+
+def _practice_unavailable_response():
+    """Static text — do not embed the untrusted URL segment (XSS)."""
+    return HttpResponse(
+        "The practice is not available.",
+        status=404,
+        content_type="text/plain; charset=utf-8",
+    )
     
     
 
@@ -1235,6 +1252,8 @@ def home_practice_redirect(request, base, id):
     """
     path = request.path
     print("Path (without env):", path)
+    if not _is_safe_bot_path_id(id):
+        return _practice_unavailable_response()
     from chat_bot.Helper.verified_patient import page_bootstrap_session_id
     # Per-bot landing cache only — never the shared visitor/OTP session.
     session_id = page_bootstrap_session_id(str(id))
@@ -1326,6 +1345,9 @@ def reset_chat_session(request):
 def home_practice(request, env, base, id):
     print(type(id))
     path = request.path
+    # Never reflect the URL segment into HTML — XSS when backend says bot missing.
+    if not _is_safe_bot_path_id(id):
+        return _practice_unavailable_response()
     error_logger.error(f"=====================================================================================================", exc_info=True)
     error_logger.error(f"Path visited here {path}", exc_info=True)
     error_logger.error(f"===================================================================================================", exc_info=True)
@@ -1531,10 +1553,10 @@ def home_practice(request, env, base, id):
                 "is_evaa":is_evaa
             })
         else:
-            return HttpResponse(f"The Practice {id} is not available")
+            return _practice_unavailable_response()
     else:
         # return HttpResponse(f"{status_code} , {file_name}")
-        return HttpResponse(f"The Practice {id} is not available")
+        return _practice_unavailable_response()
 
 
 
@@ -1898,10 +1920,10 @@ def homeSessionApi(request):
             # return {"sessionMessagesList":json_str}
             return JsonResponse({"sessionMessagesList": json_str, 'session_id': session_id})
         else:
-            return HttpResponse(f"The Practice {id} is not available")
+            # Builtin id is safe today; keep a static body so path segments never echo into HTML.
+            return JsonResponse({"error": "The practice is not available."}, status=404)
     else:
-        # return HttpResponse(f"{status_code} , {file_name}")
-        return HttpResponse(f"The Practice {id} is not available")
+        return JsonResponse({"error": "The practice is not available."}, status=404)
     # except Exception as e:
     #     exc_type, exc_value, exc_tb = sys.exc_info()
     #     tb = traceback.extract_tb(exc_tb)
