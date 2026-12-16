@@ -1097,15 +1097,31 @@ def emergency_view(request):
     session_id = get_visitor_id_from_request(request)
     print("Visitor ID from token: emergency_view", session_id) 
     
-    customer_id = data.get('customer_id', 0)
     practice = data.get("path",'')
     chat_source = data.get("chat_source",'')
-    phone_number = data.get('phone_number', '')
-    path_var = data.get("path",'')    
+    path_var = data.get("path",'')
+    from chat_bot.Helper.verified_patient import (
+        bot_id_from_path,
+        get_chat_logging_attribution,
+    )
+    practice_label = path_var.split("/")[-2] if path_var else ""
+    attr = get_chat_logging_attribution(
+        session_id, practice_label, bot_id=bot_id_from_path(path_var)
+    )
     
     emergency_responses = (
         f"Thank you for sharing your details, take care!")
-    history_update(request, practice.split("/")[-2], emergency_responses, customer_id, session_id, chat_source, path_var,phone_number,True)
+    history_update(
+        request,
+        practice_label,
+        emergency_responses,
+        attr["customer_id"],
+        session_id,
+        chat_source,
+        path_var,
+        attr["phone_number"],
+        True,
+    )
     return JsonResponse({"message": emergency_responses})
 
 def authenticate_practice(token, bot_id):
@@ -2549,14 +2565,23 @@ def chat_history_api(path_var , token,request):
     sessionIdVar = data[0].get("sessionId") or ""
     is_Evvas = bool(redis_get(sessionIdVar, f"is_Evvas_{sessionIdVar}", False))
     from chat_bot.Helper.parent_assertion import get_bound_bot_user_guid
+    from chat_bot.Helper.verified_patient import (
+        bot_id_from_path,
+        get_chat_logging_attribution,
+    )
     # Only attach a parent-verified BotUserGuid; never one inferred from demographics.
     bot_user_guid = get_bound_bot_user_guid(sessionIdVar) or ""
+    # Strip attacker-chosen customerId / patientPhone — only OTP-bound attribution.
+    practice_label = p[-2] if len(p) >= 2 else ""
+    attr = get_chat_logging_attribution(
+        sessionIdVar, practice_label, bot_id=bot_id_from_path(path_var)
+    )
 
     for item in data:
         item["Is_Evvas"] = is_Evvas
         item["BotUserGuid"] = bot_user_guid
-        item["customerId"] = str(item.get("customerId") or "0")
-        item["patientPhone"] = str(item.get("patientPhone") or "")
+        item["customerId"] = attr["customer_id"]
+        item["patientPhone"] = attr["phone_number"]
         item["LLM_TOKEN_IN"] = int(item.get("LLM_TOKEN_IN") or 0)
         item["LLM_TOKEN_OUT"] = int(item.get("LLM_TOKEN_OUT") or 0)
     l.clear()
@@ -2910,7 +2935,6 @@ def chatbot_view(request):
         practice = data.get('practice', '')
         path = data.get("path",'')
         welcome_message = data.get('welcome_message', '')
-        phone_number = data.get('phone_number', '')
         locationName = data.get('locationName', '')
         if locationName is not None and locationName.strip() != '':
             CachedLocation = locationName
@@ -2932,6 +2956,22 @@ def chatbot_view(request):
         
         practice = path_var
         print("token resolved server-side")
+
+        # Chat logging attribution: never trust request customer_id / phone_number.
+        from chat_bot.Helper.verified_patient import (
+            bot_id_from_path,
+            get_chat_logging_attribution,
+        )
+        _practice_label = (
+            path_var.split("/")[-2]
+            if path_var and "/" in path_var
+            else (path_var or "")
+        )
+        _attr = get_chat_logging_attribution(
+            session_id, _practice_label, bot_id=bot_id_from_path(path_var)
+        )
+        phone_number = _attr["phone_number"]
+        customer_id = _attr["customer_id"]
         
         # Slot 2 :
         try :
@@ -2943,7 +2983,6 @@ def chatbot_view(request):
     
 
         tab_id = data.get('tab_id', '')  # Capture the tab_id from the request
-        customer_id = data.get('customer_id', 0)  
         feedback_initiated = data.get('feedback_initiated', 0) 
         
         try:
@@ -3431,16 +3470,13 @@ def get_optical_order_status_ui(request):
         data = json.loads(request.body.decode('utf-8'))
         open_slot_id = data.get('open_slot_id', '')
         patient_number = data.get('patient_number', '')  # Match the parameter name in Postman
-        customer_id = data.get('customer_id', '')
         chat_source = data.get('chat_source', '')
-        phone_number = data.get('phone_number', '')
         path = data.get('path','')
         practice = path.split('/')[-2]
         first_name = data.get('first_name', '')
         last_name = data.get('last_name', '')
         middle_name = data.get('middle_name', '')
         dob = data.get('dob', '')
-        phone_number = data.get('phone_number', '')
         email = data.get('email', '')
         # Do not print patient_number / demographics — PHI.
 
@@ -3449,12 +3485,21 @@ def get_optical_order_status_ui(request):
         if not patient_number:
             return JsonResponse({"response": "No Optical order data found for this patient (patient doesn't exist)."}, status=400)
 
-        from chat_bot.Helper.verified_patient import deny_unbound_patient, bot_id_from_path
+        from chat_bot.Helper.verified_patient import (
+            deny_unbound_patient,
+            bot_id_from_path,
+            get_chat_logging_attribution,
+        )
         denied = deny_unbound_patient(
             session_id, practice, patient_number, bot_id=bot_id_from_path(path)
         )
         if denied:
             return denied
+        attr = get_chat_logging_attribution(
+            session_id, practice, bot_id=bot_id_from_path(path)
+        )
+        customer_id = attr["customer_id"]
+        phone_number = attr["phone_number"]
 
         # Construct the external API URL
         url = f"{base_url}api/Appointment/CB_GetOpticalOrderStatus?patientNumber={patient_number}"
@@ -3534,21 +3579,26 @@ def save_user_ratings(request):
         print("Visitor ID from token: save_user_ratings", session_id)
         data = json.loads(request.body.decode('utf-8'))
     
-        # customerId = data.get('customer_id','')
-        customer_id = data.get('customer_id','')
         feedback = data.get('feedback','')
         chat_source = data.get('chat_source','')
         path = data.get('path', '')
-        phone_number = data.get('phone_number', '') 
 
         print("&"*50)
-        print("customerId",customer_id)
         print("sessionId",session_id)
         print("feedback",feedback)
         print("path",path)
         print("chat_source",chat_source)
 
         practice = path.split('/')[-2]
+        from chat_bot.Helper.verified_patient import (
+            bot_id_from_path,
+            get_chat_logging_attribution,
+        )
+        attr = get_chat_logging_attribution(
+            session_id, practice, bot_id=bot_id_from_path(path)
+        )
+        customer_id = attr["customer_id"]
+        phone_number = attr["phone_number"]
 
         token=get_welcomeform_token(practice, request, session_id)
         practice_token = get_practice_token(session_id, practice, request)
@@ -3613,19 +3663,25 @@ def save_bot_chats(request):
         
         data = json.loads(request.body.decode('utf-8'))
 
-        customer_id = data.get('customer_id','')
         chat_source = data.get('chat_source','')
         message = data.get('message','')
-        phone_number = data.get('phone_number', '')
         path = data.get('path', '')
         token = get_auth_maximEyes_credentials(session_id, path, request)
         practice = path.split('/')[-2]
+        from chat_bot.Helper.verified_patient import (
+            bot_id_from_path,
+            get_chat_logging_attribution,
+        )
+        attr = get_chat_logging_attribution(
+            session_id, practice, bot_id=bot_id_from_path(path)
+        )
+        customer_id = attr["customer_id"]
+        phone_number = attr["phone_number"]
         locationName = data.get('locationName', '')
         if locationName is not None and locationName.strip() != '':
             CachedLocation = locationName
         print("&"*50)
         print("message",message)
-        print("customerId",customer_id)
         print("sessionId",session_id)
         print("path",path)
         print("chat_source",chat_source)
@@ -3664,19 +3720,25 @@ def save_user_chats(request):
         print("Visitor ID from token: save_user_chats", session_id)
         data = json.loads(request.body.decode('utf-8'))
 
-        customer_id = data.get('customer_id','')
         chat_source = data.get('chat_source','')
         message = data.get('message','')
-        phone_number = data.get('phone_number', '')
         path = data.get('path', '')
         token = get_auth_maximEyes_credentials(session_id, path, request)
         practice = path.split('/')[-2]
+        from chat_bot.Helper.verified_patient import (
+            bot_id_from_path,
+            get_chat_logging_attribution,
+        )
+        attr = get_chat_logging_attribution(
+            session_id, practice, bot_id=bot_id_from_path(path)
+        )
+        customer_id = attr["customer_id"]
+        phone_number = attr["phone_number"]
         locationName = data.get('locationName', '')
         if locationName is not None and locationName.strip() != '':
             CachedLocation = locationName
         print("&"*50)
         print("message",message)
-        print("customerId",customer_id)
         print("sessionId",session_id)
         print("path",path)
         print("chat_source",chat_source)
@@ -4036,6 +4098,16 @@ def get_tags_cs(request):
 #=============================================================================================================================>>>>>
 #=============================================================================================================================>>>>>
 def history_update(request, practice, all_appointments_str, customer_id, session_id, chat_source, path,phone_number="",IsEmergency = False):
+            from chat_bot.Helper.verified_patient import (
+                bot_id_from_path,
+                get_chat_logging_attribution,
+            )
+            # Ignore caller-supplied customer_id / phone — OTP-bound only.
+            attr = get_chat_logging_attribution(
+                session_id, practice, bot_id=bot_id_from_path(path or "")
+            )
+            customer_id = attr["customer_id"]
+            phone_number = attr["phone_number"]
             practice_token = get_practice_token(session_id, practice, request)
             update_chat_history(request, session_id, "assistant", all_appointments_str )
             print('customer id is :::::::::::::::::::::::::::::: ', customer_id)

@@ -326,6 +326,29 @@ def deny_unbound_customer(
     return JsonResponse({"error": "Not authorized for this patient."}, status=403)
 
 
+def get_chat_logging_attribution(
+    session_id: str,
+    practice: str,
+    bot_id: Optional[str] = None,
+) -> dict[str, str]:
+    """
+    customerId / patientPhone for CB_SaveChat.
+
+    Never trust request-body customer_id or phone_number. Unverified guests
+    log as customer \"0\" with an empty phone; OTP-bound sessions use only the
+    identity stored by bind_verified_patient / store_otp_verified_identity.
+    """
+    identity = get_verified_identity(session_id)
+    if not identity or not _identity_scoped_to_request(identity, practice, bot_id):
+        return {"customer_id": "0", "phone_number": ""}
+    cust = identity.get("customer_id")
+    phone = _norm_phone(identity.get("phone"))
+    return {
+        "customer_id": str(cust) if cust not in (None, "", "0") else "0",
+        "phone_number": phone or "",
+    }
+
+
 def get_otp_bound_handoff_phone(
     session_id: str, practice: str, bot_id: Optional[str] = None
 ) -> Optional[str]:
