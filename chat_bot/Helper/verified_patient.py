@@ -373,6 +373,9 @@ MAX_OTP_RECIPIENT_FAILURES_LIFETIME = 25
 OTP_RECIPIENT_LIFETIME_TTL_SECONDS = 10 * 365 * 24 * 60 * 60  # ~10y; cache requires TTL
 MAX_OTP_SENDS = 3
 OTP_SEND_WINDOW_SECONDS = 15 * 60
+# Caps not tied to recipient — stop SMS-pumping via rotating destinations / reminted JWTs.
+MAX_OTP_SENDS_PER_SESSION = 5
+MAX_OTP_SENDS_PER_IP = 10
 
 
 def otp_recipient_key(challenge: dict[str, Any]) -> str:
@@ -443,7 +446,7 @@ def _otp_attempt_keys(
 
 
 def _otp_send_keys(session_id: str, challenge: dict[str, Any]) -> tuple[str, ...]:
-    """Send limits: session+recipient (and IP+recipient), not a global recipient lock."""
+    """Per session+recipient send key (not a global per-recipient owner lock)."""
     recipient = otp_recipient_key(challenge)
     return (
         f"otp_send_session_recipient:{session_id}:{recipient}",
@@ -455,6 +458,14 @@ def _otp_send_ip_key(challenge: dict[str, Any], client_ip: str) -> str:
         f"otp_send_recipient_ip:"
         f"{otp_recipient_key(challenge)}:{_normalize_client_ip(client_ip)}"
     )
+
+
+def _otp_send_session_key(session_id: str) -> str:
+    return f"otp_send_session:{session_id}"
+
+
+def _otp_send_ip_global_key(client_ip: str) -> str:
+    return f"otp_send_ip:{_normalize_client_ip(client_ip)}"
 
 
 def _bump_counter(key: str, window: int) -> int:
@@ -637,8 +648,8 @@ def otp_send_blocked(
     request=None,
 ) -> bool:
     """
-    Throttle OTP sends for this session/IP. Do not use a global recipient
-    failure counter — that lets an outsider lock the owner out of OTP.
+    Read-only view of send budgets. Prefer reserve_otp_send before CB_SendOTP
+    so concurrent requests cannot all pass a stale check.
     """
     from django.core.cache import cache
 
@@ -651,10 +662,57 @@ def otp_send_blocked(
         return True
     if int(cache.get(_otp_send_ip_key(challenge, ip)) or 0) >= MAX_OTP_SENDS:
         return True
+    if int(cache.get(_otp_send_session_key(session_id)) or 0) >= MAX_OTP_SENDS_PER_SESSION:
+        return True
+    if int(cache.get(_otp_send_ip_global_key(ip)) or 0) >= MAX_OTP_SENDS_PER_IP:
+        return True
     for key in _otp_send_keys(session_id, challenge):
         if int(cache.get(key) or 0) >= MAX_OTP_SENDS:
             return True
     return False
+
+
+def reserve_otp_send(
+    session_id: str,
+    challenge: dict[str, Any],
+    *,
+    client_ip: Optional[str] = None,
+    request=None,
+) -> bool:
+    """
+    Atomically consume one OTP-send slot before calling CB_SendOTP.
+
+    Check-then-record after the upstream call lets parallel guests all see the
+    old count and exceed MAX_OTP_SENDS. Reservation also bumps session-wide and
+    IP-wide counters so rotating recipients cannot SMS-pump past the per-
+    recipient cap.
+    """
+    if request is not None and not client_ip:
+        client_ip = _client_ip_from_request(request)
+    ip = _normalize_client_ip(client_ip)
+    if _recipient_ip_failures_at_cap(challenge, ip):
+        return False
+
+    recipient_ip_count = _bump_counter(
+        _otp_send_ip_key(challenge, ip), OTP_SEND_WINDOW_SECONDS
+    )
+    session_recipient_counts = [
+        _bump_counter(key, OTP_SEND_WINDOW_SECONDS)
+        for key in _otp_send_keys(session_id, challenge)
+    ]
+    session_count = _bump_counter(
+        _otp_send_session_key(session_id), OTP_SEND_WINDOW_SECONDS
+    )
+    ip_count = _bump_counter(_otp_send_ip_global_key(ip), OTP_SEND_WINDOW_SECONDS)
+
+    if (
+        recipient_ip_count > MAX_OTP_SENDS
+        or any(c > MAX_OTP_SENDS for c in session_recipient_counts)
+        or session_count > MAX_OTP_SENDS_PER_SESSION
+        or ip_count > MAX_OTP_SENDS_PER_IP
+    ):
+        return False
+    return True
 
 
 def record_otp_send(
@@ -664,9 +722,7 @@ def record_otp_send(
     client_ip: Optional[str] = None,
     request=None,
 ) -> None:
-    if request is not None and not client_ip:
-        client_ip = _client_ip_from_request(request)
-    ip = _normalize_client_ip(client_ip)
-    _bump_counter(_otp_send_ip_key(challenge, ip), OTP_SEND_WINDOW_SECONDS)
-    for key in _otp_send_keys(session_id, challenge):
-        _bump_counter(key, OTP_SEND_WINDOW_SECONDS)
+    """Legacy helper: prefer reserve_otp_send before the backend call."""
+    reserve_otp_send(
+        session_id, challenge, client_ip=client_ip, request=request
+    )

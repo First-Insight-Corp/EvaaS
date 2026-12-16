@@ -34,8 +34,7 @@ from chat_bot.Helper.verified_patient import (
     reserve_otp_attempt,
     record_otp_failure,
     clear_otp_failures,
-    otp_send_blocked,
-    record_otp_send,
+    reserve_otp_send,
     bot_id_from_path,
     get_otp_bound_lookup_fields,
     _norm_phone,
@@ -383,7 +382,9 @@ def send_otp_api(request, session_id) -> JsonResponse:
         "is_sms": is_sms,
         "is_email": is_email,
     }
-    if otp_send_blocked(session_id, send_challenge, request=request):
+    # Consume the send budget atomically BEFORE CB_SendOTP so concurrent
+    # guests cannot all pass a stale read and exceed MAX_OTP_SENDS.
+    if not reserve_otp_send(session_id, send_challenge, request=request):
         return JsonResponse(
             {"error": "Too many OTP requests. Try again later."},
             status=429,
@@ -416,7 +417,6 @@ def send_otp_api(request, session_id) -> JsonResponse:
                 is_sms=is_sms,
                 is_email=is_email,
             )
-            record_otp_send(session_id, send_challenge, request=request)
         except ValueError as e:
             return JsonResponse({"error": str(e)}, status=400)
     

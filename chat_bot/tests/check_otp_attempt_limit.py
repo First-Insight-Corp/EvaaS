@@ -64,6 +64,8 @@ from chat_bot.Helper.verified_patient import (  # noqa: E402
     MAX_OTP_ATTEMPTS,
     MAX_OTP_RECIPIENT_FAILURES,
     MAX_OTP_RECIPIENT_FAILURES_LIFETIME,
+    MAX_OTP_SENDS,
+    MAX_OTP_SENDS_PER_IP,
     OTP_RECIPIENT_FAILURE_TTL_SECONDS,
     OTP_RECIPIENT_LIFETIME_TTL_SECONDS,
     _otp_attempt_keys,
@@ -74,6 +76,7 @@ from chat_bot.Helper.verified_patient import (  # noqa: E402
     otp_send_blocked,
     remember_otp_challenge,
     reserve_otp_attempt,
+    reserve_otp_send,
 )
 
 challenge = {
@@ -201,10 +204,44 @@ assert int(_cache_data.get(life_key) or 0) == 3
 clear_otp_failures(sid, "practice", challenge=ch, client_ip="198.51.100.4")
 assert int(_cache_data.get(life_key) or 0) == 3
 
+# reserve_otp_send must consume budget before CB_SendOTP (no check-then-record race).
+_store.clear()
+_cache_data.clear()
+send_ch = {
+    "is_sms": True,
+    "is_email": False,
+    "phone": "5551112222",
+    "email": "",
+}
+for _ in range(MAX_OTP_SENDS):
+    assert reserve_otp_send("sess-send", send_ch, client_ip="203.0.113.77")
+assert not reserve_otp_send(
+    "sess-send", send_ch, client_ip="203.0.113.77"
+), "FAIL: concurrent-style sends exceeded MAX_OTP_SENDS after reservation"
+
+# Rotating recipients still hits the IP-wide send cap (SMS-pumping defence).
+_store.clear()
+_cache_data.clear()
+for i in range(MAX_OTP_SENDS_PER_IP):
+    ch_i = {
+        "is_sms": True,
+        "is_email": False,
+        "phone": f"555000{i:04d}"[-10:],
+        "email": "",
+    }
+    assert reserve_otp_send(f"sess-{i}", ch_i, client_ip="203.0.113.88"), i
+assert not reserve_otp_send(
+    "sess-extra",
+    {"is_sms": True, "is_email": False, "phone": "5559998888", "email": ""},
+    client_ip="203.0.113.88",
+), "FAIL: IP-wide OTP send cap missing"
+
 src = (ROOT / "DataAccess" / "AppointmentDA.py").read_text(encoding="utf-8", errors="replace")
 send = src[src.find("def send_otp_api") : src.find("def validate_otp_api")]
-assert "otp_send_blocked" in send and "record_otp_send" in send
+assert "reserve_otp_send" in send
+assert "record_otp_send" not in send
 assert "request=request" in send
+assert send.find("reserve_otp_send(") < send.find('f"{base_url}CB_SendOTP"')
 
 val_start = src.find("def validate_otp_api")
 val_end = src.find("\ndef ", val_start + 1)
@@ -217,5 +254,7 @@ vp = (ROOT / "Helper" / "verified_patient.py").read_text(encoding="utf-8", error
 code = "\n".join(line for line in vp.splitlines() if not line.lstrip().startswith("#"))
 assert "otp_fail_recipient_ip_lifetime:" in code
 assert "otp_fail_recipient_lifetime:" not in code or "otp_fail_recipient_ip_lifetime:" in code
+assert "def reserve_otp_send" in code
+assert "otp_send_ip:" in code
 assert "clear_otp_challenge(session_id)" in code
 print("OK: OTP failure caps are recipient+IP; owner not locked by attacker")
