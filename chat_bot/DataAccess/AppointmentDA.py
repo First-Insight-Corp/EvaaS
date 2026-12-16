@@ -89,8 +89,28 @@ def book_appointment_api(request, session_id, path: str) -> Dict[str, Any]:
     if(IsNewPatient):
         strIsNewPatient = "True"
 
+    from chat_bot.Helper.supported_features import (
+        CB_ALLOW_APPOINTMENT_BOOKING,
+        CB_ALLOW_APPOINTMENT_RESCHEDULING,
+        feature_forbidden_dict,
+    )
+
     # Server-side OTP gate: never trust request demographics/contacts for the schedule write.
     bot_id = bot_id_from_path(path or data.get("path", ""))
+    feature_key = (
+        CB_ALLOW_APPOINTMENT_RESCHEDULING
+        if isReschedule
+        else CB_ALLOW_APPOINTMENT_BOOKING
+    )
+    denied_feature = feature_forbidden_dict(
+        session_id,
+        feature_key,
+        bot_id=bot_id,
+        customer_id=data.get("customer_id", "0"),
+    )
+    if denied_feature:
+        return denied_feature
+
     bound = get_otp_bound_lookup_fields(session_id, practice, bot_id=bot_id)
     if not bound:
         return {
@@ -547,8 +567,29 @@ def get_patient_appointment_api(request, session_id) -> JsonResponse:
         return JsonResponse({"error": "Missing patient ID."}, status=400)
     
     practice, token, _ = get_practice_info(request, data['path'], session_id)
+    from chat_bot.Helper.supported_features import (
+        CB_ALLOW_APPOINTMENT_CANCELING,
+        CB_ALLOW_APPOINTMENT_CONFIRMATIONS,
+        CB_ALLOW_APPOINTMENT_RESCHEDULING,
+        CB_ALLOW_APPOINTMENT_STATUS_CHECKING,
+        deny_unless_any_feature,
+    )
+
+    bot_id = bot_id_from_path(data.get("path", ""))
+    denied_feature = deny_unless_any_feature(
+        session_id,
+        (
+            CB_ALLOW_APPOINTMENT_STATUS_CHECKING,
+            CB_ALLOW_APPOINTMENT_CANCELING,
+            CB_ALLOW_APPOINTMENT_RESCHEDULING,
+            CB_ALLOW_APPOINTMENT_CONFIRMATIONS,
+        ),
+        bot_id=bot_id,
+    )
+    if denied_feature:
+        return denied_feature
     denied = deny_unbound_patient(
-        session_id, practice, patient_id, bot_id=bot_id_from_path(data.get("path", ""))
+        session_id, practice, patient_id, bot_id=bot_id
     )
     if denied:
         return denied
@@ -619,7 +660,27 @@ def cancel_appointment_api(request, session_id) -> Dict[str, Any]:
 
     path = data.get("path") or ""
     practice = path.split("/")[-2] if "/" in path else ""
+    from chat_bot.Helper.supported_features import (
+        CB_ALLOW_APPOINTMENT_CANCELING,
+        CB_ALLOW_APPOINTMENT_RESCHEDULING,
+        feature_forbidden_dict,
+    )
+
     bot_id = bot_id_from_path(path)
+    feature_key = (
+        CB_ALLOW_APPOINTMENT_RESCHEDULING
+        if data.get("IsAppointmentIsReschedule")
+        else CB_ALLOW_APPOINTMENT_CANCELING
+    )
+    denied_feature = feature_forbidden_dict(
+        session_id,
+        feature_key,
+        bot_id=bot_id,
+        customer_id=data.get("customer_id", "0"),
+    )
+    if denied_feature:
+        return denied_feature
+
     # Always cancel as the OTP-bound patient — never the request's patient_id.
     bound_patient_id = get_otp_bound_patient_id(session_id, practice, bot_id=bot_id)
     if not bound_patient_id:
@@ -749,8 +810,19 @@ def delete_insurance_api(request, session_id) -> JsonResponse:
     logger.info('Inside delete_insurance_UI function')
     
     practice, token, practice_name = get_practice_info(request, path, session_id)
+    from chat_bot.Helper.supported_features import (
+        CB_ACCEPT_INSURANCE_DETAILS,
+        deny_unless_feature,
+    )
+
+    bot_id = bot_id_from_path(path)
+    denied_feature = deny_unless_feature(
+        session_id, CB_ACCEPT_INSURANCE_DETAILS, bot_id=bot_id
+    )
+    if denied_feature:
+        return denied_feature
     denied = deny_unbound_customer(
-        session_id, practice, customer_id, bot_id=bot_id_from_path(path)
+        session_id, practice, customer_id, bot_id=bot_id
     )
     if denied:
         return denied
@@ -786,8 +858,19 @@ def save_insurance_maximeyes_api(request, session_id) -> JsonResponse:
     logger.info('Inside save_insurance_maximeyes_api function')
     
     practice, token, practice_name = get_practice_info(request, path,session_id)
+    from chat_bot.Helper.supported_features import (
+        CB_ACCEPT_INSURANCE_DETAILS,
+        deny_unless_feature,
+    )
+
+    bot_id = bot_id_from_path(path)
+    denied_feature = deny_unless_feature(
+        session_id, CB_ACCEPT_INSURANCE_DETAILS, bot_id=bot_id
+    )
+    if denied_feature:
+        return denied_feature
     denied = deny_unbound_customer(
-        session_id, practice, ptCustomerId, bot_id=bot_id_from_path(path)
+        session_id, practice, ptCustomerId, bot_id=bot_id
     )
     if denied:
         return denied

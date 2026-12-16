@@ -248,6 +248,11 @@ def cancel_appointment_ui(request, data):
     log_event(path, "Function call : cancel_appointment_ui", 220, session_id)
     
     response = cancel_appointment_api(request, session_id)
+    if response.get("forbidden"):
+        return JsonResponse(
+            {"error": response.get("error") or "This action is not enabled for this practice."},
+            status=403,
+        )
     update_chat_history_api(request, session_id, path, response['response'], response['customer_id'], data.get('chat_source', ''),phone_number)
     usermessage2 = "Do you need further Assistance? (Yes/No)"
     update_chat_history_api(request, session_id, path, usermessage2, response['customer_id'], data.get('chat_source', ''),phone_number)

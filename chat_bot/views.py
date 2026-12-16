@@ -631,7 +631,9 @@ def get_information(user_message, request, session_id, path):
         # emergencyTriage = request.session.get(f'emergencyTriage_{session_id}')
         
         
-        api_data = redis_get(session_id, f'supportedFeatures_{session_id}')
+        from chat_bot.Helper.supported_features import get_supported_features
+
+        api_data = get_supported_features(session_id) or {}
         emergency_responses = redis_get(session_id, f'emergencyResponse_{session_id}')
         emergencyTriage = redis_get(session_id, f'emergencyTriage_{session_id}')
         
@@ -1572,7 +1574,12 @@ def home_practice(request, env, base, id):
             
             # redis_set(session_id, f'system_prompt_{session_id}', system_prompt)
             # redis_set(session_id, f'emergencyResponse_{session_id}', EmergencyResponse)
-            # redis_set(session_id, f'supportedFeatures_{session_id}', supportedFeatures)
+            # Keep features server-side only (not in render context) for endpoint gates.
+            from chat_bot.Helper.supported_features import store_supported_features
+
+            store_supported_features(session_id, supportedFeatures, bot_id=str(id))
+            redis_set(session_id, f"emergencyResponse_{session_id}", EmergencyResponse)
+            redis_set(session_id, f"emergencyTriage_{session_id}", emergencyTriage)
             
             # # is_evaa = True
             # # request.session[f'is_evaa_{session_id}'] = is_evaa
@@ -1978,8 +1985,9 @@ def homeSessionApi(request):
             
             redis_set(session_id, f'system_prompt_{session_id}', system_prompt)
             redis_set(session_id, f'emergencyResponse_{session_id}', EmergencyResponse)
-            redis_set(session_id, f'supportedFeatures_{session_id}', supportedFeatures)
-            
+            from chat_bot.Helper.supported_features import store_supported_features
+
+            store_supported_features(session_id, supportedFeatures, bot_id=str(website_id))
         
             redis_set(session_id, f'is_evaa_{session_id}', is_evaa)
             
@@ -3671,11 +3679,22 @@ def get_optical_order_status_ui(request):
         if not patient_number:
             return JsonResponse({"response": "No Optical order data found for this patient (patient doesn't exist)."}, status=400)
 
+        from chat_bot.Helper.supported_features import (
+            CB_ALLOW_OPTICAL_ORDER_CHECKS,
+            deny_unless_feature,
+        )
         from chat_bot.Helper.verified_patient import (
             deny_unbound_patient,
             bot_id_from_path,
             get_chat_logging_attribution,
         )
+        denied_feature = deny_unless_feature(
+            session_id,
+            CB_ALLOW_OPTICAL_ORDER_CHECKS,
+            bot_id=bot_id_from_path(path),
+        )
+        if denied_feature:
+            return denied_feature
         denied = deny_unbound_patient(
             session_id, practice, patient_number, bot_id=bot_id_from_path(path)
         )
@@ -4359,7 +4378,18 @@ def get_patient_appointment_status(request):
         all_appointments_str = "User Not Found, Failed to get appointment."
         return JsonResponse({"response": all_appointments_str})
 
+    from chat_bot.Helper.supported_features import (
+        CB_ALLOW_APPOINTMENT_STATUS_CHECKING,
+        deny_unless_feature,
+    )
     from chat_bot.Helper.verified_patient import deny_unbound_patient, bot_id_from_path
+    denied_feature = deny_unless_feature(
+        session_id,
+        CB_ALLOW_APPOINTMENT_STATUS_CHECKING,
+        bot_id=bot_id_from_path(path),
+    )
+    if denied_feature:
+        return denied_feature
     denied = deny_unbound_patient(
         session_id, practice, patient_id, bot_id=bot_id_from_path(path)
     )
@@ -4513,6 +4543,21 @@ def update_appointment_status(request):
             phone_number = data.get('phone_number', '')
             path = data.get('path', '')
             practice = path.split('/')[-2]
+
+            from chat_bot.Helper.supported_features import (
+                CB_ALLOW_APPOINTMENT_CONFIRMATIONS,
+                deny_unless_feature,
+            )
+
+            from chat_bot.Helper.verified_patient import bot_id_from_path as _bot_id_from_path
+
+            denied_feature = deny_unless_feature(
+                session_id,
+                CB_ALLOW_APPOINTMENT_CONFIRMATIONS,
+                bot_id=_bot_id_from_path(path),
+            )
+            if denied_feature:
+                return denied_feature
         
             bearer_token = get_welcomeform_token(practice, request)
             
@@ -4611,6 +4656,10 @@ def sync_insurance_data(request):
         print(f"Error fetching the practice or token: {e}")
         return JsonResponse({"error": "Failed to get practice or token."}, status=500)
 
+    from chat_bot.Helper.supported_features import (
+        CB_ACCEPT_INSURANCE_DETAILS,
+        deny_unless_feature,
+    )
     from chat_bot.Helper.verified_patient import (
         deny_unbound_customer,
         deny_unbound_patient,
@@ -4619,6 +4668,12 @@ def sync_insurance_data(request):
     )
 
     bot_id = bot_id_from_path(path)
+    denied_feature = deny_unless_feature(
+        session_id, CB_ACCEPT_INSURANCE_DETAILS, bot_id=bot_id
+    )
+    if denied_feature:
+        return denied_feature
+
     client_customer_id = data.get("pt_customerID") or data.get("ptCustomerId") or data.get("customer_id")
     client_patient_number = data.get("patientNumber")
     denied = deny_unbound_customer(
