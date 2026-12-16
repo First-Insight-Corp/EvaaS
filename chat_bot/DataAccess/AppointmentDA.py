@@ -371,7 +371,7 @@ def send_otp_api(request, session_id) -> JsonResponse:
         "is_sms": is_sms,
         "is_email": is_email,
     }
-    if otp_send_blocked(session_id, send_challenge):
+    if otp_send_blocked(session_id, send_challenge, request=request):
         return JsonResponse(
             {"error": "Too many OTP requests. Try again later."},
             status=429,
@@ -404,7 +404,7 @@ def send_otp_api(request, session_id) -> JsonResponse:
                 is_sms=is_sms,
                 is_email=is_email,
             )
-            record_otp_send(session_id, send_challenge)
+            record_otp_send(session_id, send_challenge, request=request)
         except ValueError as e:
             return JsonResponse({"error": str(e)}, status=400)
     
@@ -425,9 +425,10 @@ def validate_otp_api(request, session_id) -> JsonResponse:
             status=403,
         )
     # Consume a guess slot atomically BEFORE CB_ValidateOTP so parallel requests
-    # cannot all pass a read-only check and then spray guesses.
+    # cannot all pass a read-only check and then spray guesses. Caps are
+    # recipient+IP so an outsider cannot lock the owner out of OTP.
     allowed, challenge = reserve_otp_attempt(
-        session_id, practice, challenge=challenge
+        session_id, practice, challenge=challenge, request=request
     )
     if not allowed or not challenge:
         return JsonResponse(
@@ -487,15 +488,21 @@ def validate_otp_api(request, session_id) -> JsonResponse:
                 challenge=live,
             )
         except ValueError as e:
-            if record_otp_failure(session_id, practice, challenge=live):
+            if record_otp_failure(
+                session_id, practice, challenge=live, request=request
+            ):
                 return JsonResponse(
                     {"error": "Too many invalid OTP attempts. Try again later."},
                     status=429,
                 )
             return JsonResponse({"error": str(e)}, status=403)
-        clear_otp_failures(session_id, practice, challenge=live)
+        clear_otp_failures(
+            session_id, practice, challenge=live, request=request
+        )
     else:
-        if record_otp_failure(session_id, practice, challenge=challenge):
+        if record_otp_failure(
+            session_id, practice, challenge=challenge, request=request
+        ):
             return JsonResponse(
                 {"error": "Too many invalid OTP attempts. Try again later."},
                 status=429,

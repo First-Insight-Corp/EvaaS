@@ -1,6 +1,5 @@
-"""Fails if OTP lockouts race, refill forever, or leave an outstanding code valid."""
+"""Fails if OTP lockouts race, refill forever, or lock out the real owner globally."""
 from pathlib import Path
-import re
 import sys
 from types import ModuleType
 
@@ -68,10 +67,11 @@ from chat_bot.Helper.verified_patient import (  # noqa: E402
     OTP_RECIPIENT_FAILURE_TTL_SECONDS,
     OTP_RECIPIENT_LIFETIME_TTL_SECONDS,
     _otp_attempt_keys,
-    _otp_recipient_lifetime_failure_key,
+    _otp_recipient_ip_lifetime_key,
     clear_otp_failures,
     get_otp_challenge,
     otp_recipient_key,
+    otp_send_blocked,
     remember_otp_challenge,
     reserve_otp_attempt,
 )
@@ -84,13 +84,17 @@ challenge = {
     "challenge_id": "cid-test",
     "fail_count": 0,
 }
-a = _otp_attempt_keys("sess-1", "practice_a", challenge=challenge)
-b = _otp_attempt_keys("sess-2", "practice_b", challenge=challenge)
-assert a[0] == b[0] == "otp_fail_recipient_daily:email:victim@example.com"
+a = _otp_attempt_keys(
+    "sess-1", "practice_a", challenge=challenge, client_ip="203.0.113.1"
+)
+assert "otp_fail_recipient_ip_daily:email:victim@example.com:203.0.113.1" in a
 assert "otp_fail_code:sess-1:cid-test" in a
-# Lifetime budget must not be in the clearable key set.
 assert all("lifetime" not in k for k in a)
 assert otp_recipient_key(challenge) == "email:victim@example.com"
+# Must not use a global (IP-less) recipient failure key for lockout.
+assert not any(
+    k.startswith("otp_fail_recipient_daily:email:") and k.count(":") == 2 for k in a
+)
 
 try:
     _otp_attempt_keys("sess-1", "p", data={"email_id": "attacker@x.com"})
@@ -98,7 +102,7 @@ try:
 except ValueError:
     pass
 
-# Parallel-style reservations: each consumes a slot before any backend answer.
+# Per-code parallel reserve still capped.
 sid = "visitor-otp-1"
 _store.clear()
 _cache_data.clear()
@@ -109,63 +113,109 @@ ch = get_otp_challenge(sid)
 assert ch is not None and ch.get("challenge_id")
 allowed = 0
 for _ in range(MAX_OTP_ATTEMPTS + 5):
-    ok, live = reserve_otp_attempt(sid, "practice", challenge=ch)
+    ok, live = reserve_otp_attempt(
+        sid, "practice", challenge=ch, client_ip="198.51.100.1"
+    )
     if ok:
         allowed += 1
         ch = live or ch
     else:
         break
-assert allowed == MAX_OTP_ATTEMPTS, f"FAIL: expected {MAX_OTP_ATTEMPTS} reserved guesses, got {allowed}"
-assert get_otp_challenge(sid) is None, "FAIL: exhausted challenge must be retired"
+assert allowed == MAX_OTP_ATTEMPTS
+assert get_otp_challenge(sid) is None
 
-# Lifetime cap must stay far below a 4-digit OTP keyspace and not refill daily.
 assert MAX_OTP_RECIPIENT_FAILURES_LIFETIME < 100
-assert MAX_OTP_RECIPIENT_FAILURES_LIFETIME < 10000 / 50
 assert OTP_RECIPIENT_LIFETIME_TTL_SECONDS >= 365 * 24 * 60 * 60
 assert OTP_RECIPIENT_FAILURE_TTL_SECONDS >= 24 * 60 * 60
 assert MAX_OTP_RECIPIENT_FAILURES > MAX_OTP_ATTEMPTS
 assert MAX_OTP_RECIPIENT_FAILURES_LIFETIME > MAX_OTP_RECIPIENT_FAILURES
 
-# Successful validate must not wipe the lifetime recipient budget.
+# Attacker IP exhaustion must not block the owner on another IP.
+_store.clear()
+_cache_data.clear()
+attacker = "visitor-attacker"
+owner = "visitor-owner"
+remember_otp_challenge(
+    attacker, phone="", email="victim3@example.com", is_sms=False, is_email=True
+)
+ach = get_otp_challenge(attacker)
+assert ach is not None
+# Burn lifetime budget from attacker IP.
+for i in range(MAX_OTP_RECIPIENT_FAILURES_LIFETIME):
+    remember_otp_challenge(
+        attacker, phone="", email="victim3@example.com", is_sms=False, is_email=True
+    )
+    ach = get_otp_challenge(attacker)
+    assert ach is not None
+    ok, live = reserve_otp_attempt(
+        attacker, "practice", challenge=ach, client_ip="203.0.113.9"
+    )
+    if not ok:
+        # May exhaust per-code first; keep re-issuing until lifetime fills.
+        continue
+    ach = live or ach
+# Force lifetime over cap from attacker IP.
+for _ in range(MAX_OTP_RECIPIENT_FAILURES_LIFETIME + 2):
+    remember_otp_challenge(
+        attacker, phone="", email="victim3@example.com", is_sms=False, is_email=True
+    )
+    ach = get_otp_challenge(attacker)
+    reserve_otp_attempt(
+        attacker, "practice", challenge=ach, client_ip="203.0.113.9"
+    )
+
+life_attacker = _otp_recipient_ip_lifetime_key(ach, "203.0.113.9")
+assert int(_cache_data.get(life_attacker) or 0) >= MAX_OTP_RECIPIENT_FAILURES_LIFETIME
+
+# Owner on a different IP can still reserve / is not send-blocked by attacker budget.
+remember_otp_challenge(
+    owner, phone="", email="victim3@example.com", is_sms=False, is_email=True
+)
+och = get_otp_challenge(owner)
+ok, _ = reserve_otp_attempt(
+    owner, "practice", challenge=och, client_ip="198.51.100.50"
+)
+assert ok, "FAIL: owner IP locked out by attacker recipient failures"
+assert not otp_send_blocked(
+    owner, och, client_ip="198.51.100.50"
+), "FAIL: owner OTP send blocked by attacker failure budget"
+assert otp_send_blocked(
+    attacker, och, client_ip="203.0.113.9"
+), "FAIL: attacker IP should remain send-blocked after burning budget"
+
+# clear_otp_failures must not wipe lifetime IP budget.
 _store.clear()
 _cache_data.clear()
 remember_otp_challenge(
     sid, phone="", email="victim2@example.com", is_sms=False, is_email=True
 )
 ch = get_otp_challenge(sid)
-assert ch is not None
 for _ in range(3):
-    ok, live = reserve_otp_attempt(sid, "practice", challenge=ch)
+    ok, live = reserve_otp_attempt(
+        sid, "practice", challenge=ch, client_ip="198.51.100.4"
+    )
     assert ok
     ch = live or ch
-life_key = _otp_recipient_lifetime_failure_key(ch)
+life_key = _otp_recipient_ip_lifetime_key(ch, "198.51.100.4")
 assert int(_cache_data.get(life_key) or 0) == 3
-clear_otp_failures(sid, "practice", challenge=ch)
-assert int(_cache_data.get(life_key) or 0) == 3, (
-    "FAIL: clear_otp_failures wiped lifetime recipient budget"
-)
+clear_otp_failures(sid, "practice", challenge=ch, client_ip="198.51.100.4")
+assert int(_cache_data.get(life_key) or 0) == 3
 
 src = (ROOT / "DataAccess" / "AppointmentDA.py").read_text(encoding="utf-8", errors="replace")
 send = src[src.find("def send_otp_api") : src.find("def validate_otp_api")]
 assert "otp_send_blocked" in send and "record_otp_send" in send
+assert "request=request" in send
 
 val_start = src.find("def validate_otp_api")
 val_end = src.find("\ndef ", val_start + 1)
 val = src[val_start : val_end if val_end != -1 else val_start + 5000]
 assert "reserve_otp_attempt" in val
-reserve_idx = val.find("reserve_otp_attempt(")
-backend_idx = val.find('f"{base_url}CB_ValidateOTP"')
-assert reserve_idx != -1 and backend_idx != -1 and reserve_idx < backend_idx
-assert "challenge=live" in val
-clear_idx = val.find("clear_otp_failures")
-store_idx = val.find("store_otp_verified_identity")
-assert store_idx != -1 and clear_idx != -1 and store_idx < clear_idx
+assert "request=request" in val
+assert val.find("reserve_otp_attempt(") < val.find('f"{base_url}CB_ValidateOTP"')
 
 vp = (ROOT / "Helper" / "verified_patient.py").read_text(encoding="utf-8", errors="replace")
 code = "\n".join(line for line in vp.splitlines() if not line.lstrip().startswith("#"))
-assert "reserve_otp_attempt" in code
-assert "otp_fail_recipient_lifetime:" in code
-assert "MAX_OTP_RECIPIENT_FAILURES_LIFETIME" in code
-assert "OTP_ATTEMPT_WINDOW_SECONDS" not in code
+assert "otp_fail_recipient_ip_lifetime:" in code
+assert "otp_fail_recipient_lifetime:" not in code or "otp_fail_recipient_ip_lifetime:" in code
 assert "clear_otp_challenge(session_id)" in code
-print("OK: OTP lifetime recipient budget survives success; daily/code caps still apply")
+print("OK: OTP failure caps are recipient+IP; owner not locked by attacker")

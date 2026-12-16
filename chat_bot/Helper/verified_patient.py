@@ -334,12 +334,11 @@ def otp_response_is_success(response_text: str) -> bool:
 # Server-side OTP brute-force / send limits (do not rely on client JS).
 # Per issued code: hard fail cap, then the challenge is retired (code unusable).
 MAX_OTP_ATTEMPTS = 5
-# Rolling 24h soft budget (UX). Not sufficient alone for a 4-digit OTP space.
+# Failure budgets are scoped to (recipient, client_ip) — never a global
+# per-recipient counter that an outsider can fill to lock out the owner.
 MAX_OTP_RECIPIENT_FAILURES = 10
 OTP_RECIPIENT_FAILURE_TTL_SECONDS = 24 * 60 * 60
-# Hard lifetime budget per recipient: must NOT refill daily and must NOT be wiped
-# by a successful validation (victim OTP use would otherwise reset attackers).
-# 4-digit OTPs have only 10_000 values — keep lifetime guesses far below that.
+# Lifetime budget per recipient+IP (not wiped on success). Far below 4-digit space.
 MAX_OTP_RECIPIENT_FAILURES_LIFETIME = 25
 OTP_RECIPIENT_LIFETIME_TTL_SECONDS = 10 * 365 * 24 * 60 * 60  # ~10y; cache requires TTL
 MAX_OTP_SENDS = 3
@@ -355,12 +354,36 @@ def otp_recipient_key(challenge: dict[str, Any]) -> str:
     raise ValueError("OTP challenge has no recipient")
 
 
-def _otp_recipient_failure_key(challenge: dict[str, Any]) -> str:
-    return f"otp_fail_recipient_daily:{otp_recipient_key(challenge)}"
+def _normalize_client_ip(client_ip: Optional[str]) -> str:
+    ip = (client_ip or "").strip()
+    return ip or "unknown"
 
 
-def _otp_recipient_lifetime_failure_key(challenge: dict[str, Any]) -> str:
-    return f"otp_fail_recipient_lifetime:{otp_recipient_key(challenge)}"
+def _otp_recipient_ip_daily_key(challenge: dict[str, Any], client_ip: str) -> str:
+    return (
+        f"otp_fail_recipient_ip_daily:"
+        f"{otp_recipient_key(challenge)}:{_normalize_client_ip(client_ip)}"
+    )
+
+
+def _otp_recipient_ip_lifetime_key(challenge: dict[str, Any], client_ip: str) -> str:
+    return (
+        f"otp_fail_recipient_ip_lifetime:"
+        f"{otp_recipient_key(challenge)}:{_normalize_client_ip(client_ip)}"
+    )
+
+
+# Back-compat aliases for tests / older names — IP-scoped, not global.
+def _otp_recipient_failure_key(
+    challenge: dict[str, Any], client_ip: str = "unknown"
+) -> str:
+    return _otp_recipient_ip_daily_key(challenge, client_ip)
+
+
+def _otp_recipient_lifetime_failure_key(
+    challenge: dict[str, Any], client_ip: str = "unknown"
+) -> str:
+    return _otp_recipient_ip_lifetime_key(challenge, client_ip)
 
 
 def _otp_code_failure_key(session_id: str, challenge: dict[str, Any]) -> str:
@@ -374,25 +397,33 @@ def _otp_attempt_keys(
     *,
     challenge: Optional[dict[str, Any]] = None,
     data: Optional[dict[str, Any]] = None,
+    client_ip: str = "unknown",
 ) -> tuple[str, ...]:
     # practice / validate-body contacts are attacker-controlled and must not
-    # partition or reset lockouts. Keys use challenge delivery recipients only.
+    # partition or reset lockouts. Failure keys are recipient+IP (+ per-code).
     del practice
     del data
     if not challenge:
         raise ValueError("OTP attempt keys require the send challenge")
     # Lifetime key intentionally omitted — clear_otp_failures must not wipe it.
     return (
-        _otp_recipient_failure_key(challenge),
+        _otp_recipient_ip_daily_key(challenge, client_ip),
         _otp_code_failure_key(session_id, challenge),
     )
 
 
 def _otp_send_keys(session_id: str, challenge: dict[str, Any]) -> tuple[str, ...]:
+    """Send limits: session+recipient (and IP+recipient), not a global recipient lock."""
     recipient = otp_recipient_key(challenge)
     return (
-        f"otp_send_recipient:{recipient}",
         f"otp_send_session_recipient:{session_id}:{recipient}",
+    )
+
+
+def _otp_send_ip_key(challenge: dict[str, Any], client_ip: str) -> str:
+    return (
+        f"otp_send_recipient_ip:"
+        f"{otp_recipient_key(challenge)}:{_normalize_client_ip(client_ip)}"
     )
 
 
@@ -418,11 +449,20 @@ def _challenge_fail_count(challenge: Optional[dict[str, Any]]) -> int:
         return 0
 
 
-def _recipient_failures_at_cap(challenge: dict[str, Any]) -> bool:
+def _client_ip_from_request(request) -> str:
+    from chat_bot.Helper.chat_limits import client_ip_from_request
+
+    return client_ip_from_request(request) if request is not None else "unknown"
+
+
+def _recipient_ip_failures_at_cap(
+    challenge: dict[str, Any], client_ip: str
+) -> bool:
     from django.core.cache import cache
 
-    daily = int(cache.get(_otp_recipient_failure_key(challenge)) or 0)
-    lifetime = int(cache.get(_otp_recipient_lifetime_failure_key(challenge)) or 0)
+    ip = _normalize_client_ip(client_ip)
+    daily = int(cache.get(_otp_recipient_ip_daily_key(challenge, ip)) or 0)
+    lifetime = int(cache.get(_otp_recipient_ip_lifetime_key(challenge, ip)) or 0)
     return (
         daily >= MAX_OTP_RECIPIENT_FAILURES
         or lifetime >= MAX_OTP_RECIPIENT_FAILURES_LIFETIME
@@ -435,6 +475,8 @@ def otp_attempts_blocked(
     data: Optional[dict[str, Any]] = None,
     *,
     challenge: Optional[dict[str, Any]] = None,
+    client_ip: Optional[str] = None,
+    request=None,
 ) -> bool:
     from django.core.cache import cache
 
@@ -442,10 +484,12 @@ def otp_attempts_blocked(
     del data
     if not challenge:
         raise ValueError("OTP attempt check requires the send challenge")
+    if request is not None and not client_ip:
+        client_ip = _client_ip_from_request(request)
     code_used = int(cache.get(_otp_code_failure_key(session_id, challenge)) or 0)
     if code_used >= MAX_OTP_ATTEMPTS or _challenge_fail_count(challenge) >= MAX_OTP_ATTEMPTS:
         return True
-    return _recipient_failures_at_cap(challenge)
+    return _recipient_ip_failures_at_cap(challenge, client_ip or "unknown")
 
 
 def reserve_otp_attempt(
@@ -453,16 +497,22 @@ def reserve_otp_attempt(
     practice: str,
     *,
     challenge: dict[str, Any],
+    client_ip: Optional[str] = None,
+    request=None,
 ) -> tuple[bool, Optional[dict[str, Any]]]:
     """
     Atomically consume one guess slot before calling CB_ValidateOTP.
 
-    Parallel validates must not all pass a read-only check then guess. Returns
-    (allowed, live_challenge). On denial the outstanding challenge is retired.
+    Failure budgets are per (recipient, client_ip) so one attacker cannot lock
+    the real owner out of OTP. Parallel validates still cannot bypass the
+    per-code cap. Returns (allowed, live_challenge).
     """
     del practice
     if not challenge:
         raise ValueError("OTP attempt reservation requires the send challenge")
+    if request is not None and not client_ip:
+        client_ip = _client_ip_from_request(request)
+    ip = _normalize_client_ip(client_ip)
 
     live = get_otp_challenge(session_id)
     if not live:
@@ -472,11 +522,11 @@ def reserve_otp_attempt(
         return False, None
 
     daily_count = _bump_counter(
-        _otp_recipient_failure_key(live),
+        _otp_recipient_ip_daily_key(live, ip),
         OTP_RECIPIENT_FAILURE_TTL_SECONDS,
     )
     lifetime_count = _bump_counter(
-        _otp_recipient_lifetime_failure_key(live),
+        _otp_recipient_ip_lifetime_key(live, ip),
         OTP_RECIPIENT_LIFETIME_TTL_SECONDS,
     )
     code_count = _bump_counter(
@@ -503,6 +553,8 @@ def record_otp_failure(
     data: Optional[dict[str, Any]] = None,
     *,
     challenge: Optional[dict[str, Any]] = None,
+    client_ip: Optional[str] = None,
+    request=None,
 ) -> bool:
     """
     Legacy helper: prefer reserve_otp_attempt before the backend call.
@@ -511,7 +563,13 @@ def record_otp_failure(
     del data
     if not challenge:
         raise ValueError("OTP failure recording requires the send challenge")
-    locked = otp_attempts_blocked(session_id, practice, challenge=challenge)
+    locked = otp_attempts_blocked(
+        session_id,
+        practice,
+        challenge=challenge,
+        client_ip=client_ip,
+        request=request,
+    )
     if locked:
         clear_otp_challenge(session_id)
     return locked
@@ -523,18 +581,45 @@ def clear_otp_failures(
     data: Optional[dict[str, Any]] = None,
     *,
     challenge: Optional[dict[str, Any]] = None,
+    client_ip: Optional[str] = None,
+    request=None,
 ) -> None:
-    """Clear per-code / daily counters only — never the lifetime recipient budget."""
+    """Clear per-code / daily IP counters — never the lifetime IP budget."""
     from django.core.cache import cache
 
-    for key in _otp_attempt_keys(session_id, practice, challenge=challenge, data=data):
+    if request is not None and not client_ip:
+        client_ip = _client_ip_from_request(request)
+    for key in _otp_attempt_keys(
+        session_id,
+        practice,
+        challenge=challenge,
+        data=data,
+        client_ip=client_ip or "unknown",
+    ):
         cache.delete(key)
 
 
-def otp_send_blocked(session_id: str, challenge: dict[str, Any]) -> bool:
+def otp_send_blocked(
+    session_id: str,
+    challenge: dict[str, Any],
+    *,
+    client_ip: Optional[str] = None,
+    request=None,
+) -> bool:
+    """
+    Throttle OTP sends for this session/IP. Do not use a global recipient
+    failure counter — that lets an outsider lock the owner out of OTP.
+    """
     from django.core.cache import cache
 
-    if _recipient_failures_at_cap(challenge):
+    if request is not None and not client_ip:
+        client_ip = _client_ip_from_request(request)
+    ip = _normalize_client_ip(client_ip)
+    # Attacker who already burned failure budget from this IP cannot keep
+    # requesting codes for the same victim; the owner on another IP still can.
+    if _recipient_ip_failures_at_cap(challenge, ip):
+        return True
+    if int(cache.get(_otp_send_ip_key(challenge, ip)) or 0) >= MAX_OTP_SENDS:
         return True
     for key in _otp_send_keys(session_id, challenge):
         if int(cache.get(key) or 0) >= MAX_OTP_SENDS:
@@ -542,6 +627,16 @@ def otp_send_blocked(session_id: str, challenge: dict[str, Any]) -> bool:
     return False
 
 
-def record_otp_send(session_id: str, challenge: dict[str, Any]) -> None:
+def record_otp_send(
+    session_id: str,
+    challenge: dict[str, Any],
+    *,
+    client_ip: Optional[str] = None,
+    request=None,
+) -> None:
+    if request is not None and not client_ip:
+        client_ip = _client_ip_from_request(request)
+    ip = _normalize_client_ip(client_ip)
+    _bump_counter(_otp_send_ip_key(challenge, ip), OTP_SEND_WINDOW_SECONDS)
     for key in _otp_send_keys(session_id, challenge):
         _bump_counter(key, OTP_SEND_WINDOW_SECONDS)
