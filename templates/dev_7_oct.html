@@ -5789,6 +5789,32 @@
             <input hidden="" id="showExternalSourcesWhileResponding" value="{{showExternalSourcesWhileResponding}}">
             <input hidden="" id="locationNameForSaveChat" value="">
             <input hidden="" id="hdnbotid" value="">
+            {{ postmessage_allowed_origins|default_if_none:None|json_script:"chatbot-postmessage-origins" }}
+            <script>
+            (function () {
+              var el = document.getElementById("chatbot-postmessage-origins");
+              try {
+                var parsed = el ? JSON.parse(el.textContent) : [];
+                window.CHATBOT_POSTMESSAGE_ALLOWED_ORIGINS = Array.isArray(parsed) ? parsed : [];
+              } catch (e) {
+                window.CHATBOT_POSTMESSAGE_ALLOWED_ORIGINS = [];
+              }
+              window.chatbotEscapeHtml = function (str) {
+                return String(str == null ? "" : str)
+                  .replace(/&/g, "&amp;")
+                  .replace(/</g, "&lt;")
+                  .replace(/>/g, "&gt;")
+                  .replace(/"/g, "&quot;")
+                  .replace(/'/g, "&#39;");
+              };
+              window.isTrustedChatbotPostMessageOrigin = function (origin) {
+                if (!origin || origin === "null") return false;
+                if (origin === window.location.origin) return true;
+                var allowed = window.CHATBOT_POSTMESSAGE_ALLOWED_ORIGINS || [];
+                return Array.isArray(allowed) && allowed.indexOf(origin) !== -1;
+              };
+            })();
+            </script>
             <!--end::Input-->
             <!--begin:Toolbar-->
             <div class="d-flex flex-stack align-items-start" style="width: 100%;">
@@ -6386,12 +6412,13 @@
             $('#welcome_message').hide();           // To hide it (optional)
 
 
+            var esc = window.chatbotEscapeHtml || function (s) { return String(s == null ? "" : s); };
             if (practicePersonType.toLowerCase() === 'provider') {
-              welcomeMessage = welcomeMessage.replace("<FIRST_NAME>", "Dr " + jsonobj.lastName);
+              welcomeMessage = welcomeMessage.replace("<FIRST_NAME>", "Dr " + esc(jsonobj.lastName));
               console.log('welcome_message inside if block:', welcomeMessage);
             } else {
               console.log('welcome_message:', welcomeMessage);
-              welcomeMessage = welcomeMessage.replace("<FIRST_NAME>", jsonobj.firstName);
+              welcomeMessage = welcomeMessage.replace("<FIRST_NAME>", esc(jsonobj.firstName));
               console.log('welcome_message:', welcomeMessage);
             }
 
@@ -15372,17 +15399,18 @@ Yes, but there is not guarantee if you get appointment or not.
     });
 
     window.addEventListener("message", function (event) {
+        if (typeof window.isTrustedChatbotPostMessageOrigin === "function"
+            && !window.isTrustedChatbotPostMessageOrigin(event.origin)) {
+          return;
+        }
         const message = event.data;
-        if (message.type === "setUserDataForMaxLoggedUser" && message.data) {
-          //debugger;
+        if (message && message.type === "setUserDataForMaxLoggedUser" && message.data) {
           console.log("Entered in event listener of setUserDataForMaxLoggedUser");
           localStorage.clear();
 
           resetAnonymousToken(function(success) {
             if (success) {
-              //debugger;
               console.log("Token successfully reset.");
-              const userData = message.data;
               get_customer_id(message.data);
             } else {
               console.log("Failed to reset token.");

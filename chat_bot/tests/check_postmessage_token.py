@@ -24,6 +24,32 @@ for rel in ("templates/dev.html", "templates/dev_7_oct.html"):
             print(f"FAIL: {rel}:{i} still postMessages access_token to '*'")
             FAIL = True
 
+    # Inbound setUserDataForMaxLoggedUser must check event.origin.
+    if "setUserDataForMaxLoggedUser" in text:
+        if "isTrustedChatbotPostMessageOrigin" not in text:
+            print(f"FAIL: {rel} setUserData listener missing origin allowlist check")
+            FAIL = True
+        if "chatbotEscapeHtml" not in text:
+            print(f"FAIL: {rel} must HTML-escape names before append_bot_message")
+            FAIL = True
+        # Live listener must not run without an origin gate nearby.
+        live = "\n".join(
+            ln
+            for ln in text.splitlines()
+            if not ln.lstrip().startswith("//") and not ln.lstrip().startswith("<!--")
+        )
+        idx = live.find('type !== "setUserDataForMaxLoggedUser"')
+        if idx < 0:
+            idx = live.find('message.type === "setUserDataForMaxLoggedUser"')
+        if idx < 0:
+            print(f"FAIL: {rel} missing setUserDataForMaxLoggedUser handler")
+            FAIL = True
+        else:
+            window = live[max(0, idx - 500) : idx + 200]
+            if "isTrustedChatbotPostMessageOrigin" not in window:
+                print(f"FAIL: {rel} setUserData handler does not check origin")
+                FAIL = True
+
 settings = (ROOT / "healthcare_chatbot" / "settings.py").read_text(
     encoding="utf-8", errors="replace"
 )

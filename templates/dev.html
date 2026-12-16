@@ -5857,6 +5857,32 @@
             <input hidden="" id="businessName" value="" />
             <input hidden="" id="businessGuid" value="" />
             <input hidden="" id="website" value="" />
+            {{ postmessage_allowed_origins|default_if_none:None|json_script:"chatbot-postmessage-origins" }}
+            <script>
+            (function () {
+              var el = document.getElementById("chatbot-postmessage-origins");
+              try {
+                var parsed = el ? JSON.parse(el.textContent) : [];
+                window.CHATBOT_POSTMESSAGE_ALLOWED_ORIGINS = Array.isArray(parsed) ? parsed : [];
+              } catch (e) {
+                window.CHATBOT_POSTMESSAGE_ALLOWED_ORIGINS = [];
+              }
+              window.chatbotEscapeHtml = function (str) {
+                return String(str == null ? "" : str)
+                  .replace(/&/g, "&amp;")
+                  .replace(/</g, "&lt;")
+                  .replace(/>/g, "&gt;")
+                  .replace(/"/g, "&quot;")
+                  .replace(/'/g, "&#39;");
+              };
+              window.isTrustedChatbotPostMessageOrigin = function (origin) {
+                if (!origin || origin === "null") return false;
+                if (origin === window.location.origin) return true;
+                var allowed = window.CHATBOT_POSTMESSAGE_ALLOWED_ORIGINS || [];
+                return Array.isArray(allowed) && allowed.indexOf(origin) !== -1;
+              };
+            })();
+            </script>
             <!--end::Input-->
             <!--begin:Toolbar-->
             <div class="d-flex flex-stack align-items-start" style="width: 100%;">
@@ -6537,16 +6563,17 @@ async function get_customer_id(jsonobj, practiceBusinessId) {
         return;
       }
 
-      // 👉 REPLACE NAME LOGIC
+      // Escape names — postMessage / lookup values must not become HTML.
+      var esc = window.chatbotEscapeHtml || function (s) { return String(s == null ? "" : s); };
       if (practicePersonType.toLowerCase() === 'provider') {
         welcomeMessage = welcomeMessage.replace(
           "<FIRST_NAME>",
-          "Dr " + (jsonobj.lastName || "")
+          "Dr " + esc(jsonobj.lastName || "")
         );
       } else {
         welcomeMessage = welcomeMessage.replace(
           "<FIRST_NAME>",
-          jsonobj.firstName || ""
+          esc(jsonobj.firstName || "")
         );
       }
 
@@ -15403,13 +15430,16 @@ Yes, but there is not guarantee if you get appointment or not.
 window.evaaUser = null;
 
 window.addEventListener("message", (event) => {
+    if (typeof window.isTrustedChatbotPostMessageOrigin === "function"
+        && !window.isTrustedChatbotPostMessageOrigin(event.origin)) {
+      return;
+    }
     const message = event.data;
     if (!message || message.type !== "setUserDataForMaxLoggedUser" || !message.data) return;
 
     const userData = message.data;
 
     console.log("Entered in event listener of setUserDataForMaxLoggedUser");
-    console.log("EVAA USER RECEIVED:", userData);
 
     const evaaUserObj = {
         firstName: userData.firstName || "",

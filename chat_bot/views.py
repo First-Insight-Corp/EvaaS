@@ -179,6 +179,24 @@ def _practice_unavailable_response():
         status=404,
         content_type="text/plain; charset=utf-8",
     )
+
+
+def _postmessage_allowed_origins():
+    """Clinic embed origins allowed to postMessage into the chatbot widget."""
+    from django.conf import settings as dj_settings
+
+    seen: set[str] = set()
+    out: list[str] = []
+    for group in (
+        getattr(dj_settings, "CHATBOT_FRAME_ANCESTORS", None) or [],
+        getattr(dj_settings, "CORS_ALLOWED_ORIGINS", None) or [],
+    ):
+        for origin in group:
+            o = (origin or "").strip()
+            if o.startswith(("http://", "https://")) and o not in seen:
+                seen.add(o)
+                out.append(o)
+    return out
     
     
 
@@ -1550,7 +1568,8 @@ def home_practice(request, env, base, id):
                 "isAcceptInsurance":isAcceptInsurance,
                 "showExternalSourcesWhileResponding":showExternalSourcesWhileResponding,
                 "selfInsurancePolicyText":selfInsurancePolicyText,
-                "is_evaa":is_evaa
+                "is_evaa":is_evaa,
+                "postmessage_allowed_origins": _postmessage_allowed_origins(),
             })
         else:
             return _practice_unavailable_response()
