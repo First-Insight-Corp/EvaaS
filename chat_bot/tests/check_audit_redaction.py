@@ -155,6 +155,23 @@ assert not _is_sensitive_key("safe_flag")
 assert _is_sensitive_key("response")
 assert _is_sensitive_key("sessionMessagesList")
 assert _is_sensitive_key("locationName")
+assert _is_sensitive_key("htmlContent")
+assert _is_sensitive_key("textContent")
+assert _is_sensitive_key("HTML_Content")
+
+html_payload = redact_audit_body(
+    json.dumps(
+        {
+            "htmlContent": "<p>Patient Pat DOB 01/02/1990 appointment at 3pm</p>",
+            "path": "/ok",
+        }
+    )
+)
+assert html_payload is not None
+html_parsed = json.loads(html_payload)
+assert html_parsed.get("htmlContent") == "[REDACTED]"
+assert "Pat" not in html_payload
+assert "01/02/1990" not in html_payload
 
 # Generic envelopes must not ship appointment / chat prose in cleartext.
 envelope = redact_audit_body(
