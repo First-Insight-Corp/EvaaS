@@ -1034,6 +1034,9 @@ class LLMInterface:
         )
         _token_values = {"input_tokens": 0, "output_tokens": 0}
 
+        # Clear before invoke — never return another request's retrieval sources.
+        rag_tool_module.clear_last_rag_metadata()
+
         # React Agent — pass each history turn as its own message (not a list as content)
         result = None
         agent_messages = _chat_history_to_langchain_messages(chat_history)
@@ -1044,31 +1047,26 @@ class LLMInterface:
         except Exception as e:
             print(f"Got error at agent call ::: {e}")
             error_logger.error(f"Agent invoke failed: {e}", exc_info=True)
+            rag_tool_module.clear_last_rag_metadata()
             return _fallback, None, _token_values
 
         try:
             ai_responses = [msg.content for msg in result["messages"] if isinstance(msg, AIMessage)][-1]
             # Do not print ai_responses — may include patient demographics / chat PHI.
-            
-            # response1 = {
-            #     "Answer": ai_responses,
-            #     "Video_Source": None,
-            #     "PDF_Sources": None,
-            #     "Web_Sources": None,
-            #     "QnA_Source": None
-            # }
-            
+
             token_values = {
                 "input_tokens": 3000,
                 "output_tokens": 500,
             }
 
-            response1 = rag_tool_module.last_rag_metadata
+            # take() returns None when the retrieval tool did not run this turn.
+            response1 = rag_tool_module.take_last_rag_metadata()
             return ai_responses, response1, token_values
         except Exception as e:
             error_logger.error(
                 "Agent response parse failed: %s", type(e).__name__, exc_info=True
             )
+            rag_tool_module.clear_last_rag_metadata()
             return _fallback, None, _token_values
 
         # -------------------------------------------------------------------------------------------------------------

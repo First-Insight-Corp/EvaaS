@@ -6,8 +6,30 @@ from chat_bot.config import PINECONE_API_KEY, PINECONE_INDEX_NAME, base_url
 import requests
 from typing import Any, List, Optional
 
-# Last retrieval metadata for UI (read by llm_interface after agent tool call)
-last_rag_metadata: Optional[dict] = None
+# Per-request retrieval metadata for UI — never a process-wide global (cross-tenant leak).
+_last_rag_metadata: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar(
+    "last_rag_metadata", default=None
+)
+
+
+def clear_last_rag_metadata() -> None:
+    _last_rag_metadata.set(None)
+
+
+def set_last_rag_metadata(metadata: Optional[dict]) -> None:
+    _last_rag_metadata.set(metadata)
+
+
+def get_last_rag_metadata() -> Optional[dict]:
+    return _last_rag_metadata.get()
+
+
+def take_last_rag_metadata() -> Optional[dict]:
+    """Return this request's metadata and clear so it cannot leak to another caller."""
+    meta = _last_rag_metadata.get()
+    _last_rag_metadata.set(None)
+    return meta
+
 
 pinecone = Pinecone(api_key=PINECONE_API_KEY)
 index = pinecone.Index(PINECONE_INDEX_NAME)
@@ -110,7 +132,6 @@ def _hit_fields(hit: Any) -> dict:
 
 def _format_hits_for_agent(hits: list, hidden_uids: List) -> tuple[str, dict]:
     """Build agent context text and UI metadata from Pinecone hits."""
-    global last_rag_metadata
     text_chunks = []
     pdf_sources = []
     video_sources = []
@@ -209,7 +230,7 @@ def _format_hits_for_agent(hits: list, hidden_uids: List) -> tuple[str, dict]:
         "Web_Sources": web_sources or None,
         "QnA_Source": None,
     }
-    last_rag_metadata = metadata
+    set_last_rag_metadata(metadata)
 
     if not text_chunks:
         return "", metadata
@@ -256,8 +277,7 @@ def rag_retrieval_tool(query: str) -> str:
     Returns:
         Retrieved information from the knowledge base
     """
-    global last_rag_metadata
-    last_rag_metadata = None  # reset per tool call
+    clear_last_rag_metadata()  # reset for this tool call only (request-scoped)
 
     ns = get_active_namespace()
     hidden_resources_list = Get_Hidden_Resource_List()
@@ -316,15 +336,17 @@ def rag_retrieval_tool(query: str) -> str:
                 print(f"Guide search fallback error: {_ge}")
 
         if not hits:
-            last_rag_metadata = {
-                "Answer": None,
-                "Top_Guide": None,
-                "Guide_Sources": None,
-                "Video_Source": None,
-                "PDF_Sources": None,
-                "Web_Sources": None,
-                "QnA_Source": None,
-            }
+            set_last_rag_metadata(
+                {
+                    "Answer": None,
+                    "Top_Guide": None,
+                    "Guide_Sources": None,
+                    "Video_Source": None,
+                    "PDF_Sources": None,
+                    "Web_Sources": None,
+                    "QnA_Source": None,
+                }
+            )
             return "No relevant information was found in the knowledge base for this query."
 
         body, _meta = _format_hits_for_agent(hits, hidden_resources_list)
@@ -333,6 +355,6 @@ def rag_retrieval_tool(query: str) -> str:
 
     except Exception as e:
         print(f"Pinecone RAG error: {e}")
-        last_rag_metadata = None
+        clear_last_rag_metadata()
         return f"Error retrieving context from Pinecone: {e}"
 
