@@ -1592,7 +1592,8 @@ def home_practice(request, env, base, id):
                 'path': path,
                 'customer_id': customer_id,
                 'user_id': user_id,
-                'chatbot_settings_obj': chatbot_settings_obj,
+                # Never pass raw CB_GetApperance (systemPrompt / supportedFeatures) into the
+                # public template — view-source would expose internal bot config.
                 "userMessageBackColor": userMessageBackColor,
                 "sendMessageColor": sendMessageColor,
                 "chatbotHeaderColour": chatbotHeaderColour,
