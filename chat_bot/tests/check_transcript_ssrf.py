@@ -43,10 +43,13 @@ assert "transcript_rate_limited" in limits
 assert "transcript_rate_ip:" in limits
 assert "MAX_TRANSCRIPT_PER_IP_PER_MINUTE" in limits
 assert "cache.add(" in limits and "cache.incr(" in limits
-# Wall-clock must cover session.get headers, not only body reads.
-assert "thread.join(MAX_DOWNLOAD_SECONDS)" in limits.replace(" ", "")
+# Wall-clock must kill a child process — threads cannot interrupt stuck recv/get.
+assert "multiprocessing" in limits
+assert "_download_worker" in limits
+assert "proc.terminate()" in limits or "proc.kill()" in limits
+assert "parent_conn.poll(MAX_DOWNLOAD_SECONDS)" in limits.replace(" ", "")
+assert "threading.Thread" not in limits
 assert "_remaining_timeouts" in limits
-assert "threading.Thread" in limits
 assert "transcript_acquire" in limits
 assert "transcript_release" in limits
 assert "transcript_inflight:" in limits

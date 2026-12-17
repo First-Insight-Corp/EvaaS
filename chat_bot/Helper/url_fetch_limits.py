@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 import ipaddress
+import multiprocessing
 import socket
-import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Optional, Union
@@ -222,32 +222,15 @@ def _remaining_timeouts(deadline: float) -> tuple[float, float]:
     return connect, read
 
 
-def _close_download_handles(box: dict[str, Any]) -> None:
-    response = box.get("response")
-    session = box.get("session")
-    try:
-        if response is not None:
-            response.close()
-    except Exception:
-        pass
-    try:
-        if session is not None:
-            session.close()
-    except Exception:
-        pass
-
-
-def _download_limited_once(
-    target: SafeHttpsTarget, deadline: float, box: dict[str, Any]
-) -> bytes:
-    """Fetch body with size caps; caller enforces the hard wall-clock join."""
+def _download_body(target: SafeHttpsTarget, deadline: float) -> bytes:
+    """Fetch body with size caps inside the download child process."""
     session = requests.Session()
-    box["session"] = session
-    session.mount(
-        "https://",
-        _PinnedHTTPSAdapter(server_hostname=target.hostname),
-    )
+    response = None
     try:
+        session.mount(
+            "https://",
+            _PinnedHTTPSAdapter(server_hostname=target.hostname),
+        )
         connect, read = _remaining_timeouts(deadline)
         response = session.get(
             target.pinned_url,
@@ -256,7 +239,6 @@ def _download_limited_once(
             allow_redirects=False,  # redirects can hop to link-local/metadata
             headers={"Host": target.hostname},
         )
-        box["response"] = response
         if time.monotonic() > deadline:
             raise ValueError("Audio download timed out.")
         if response.status_code != 200:
@@ -266,7 +248,6 @@ def _download_limited_once(
         encoding = (response.headers.get("Content-Encoding") or "").strip()
         if encoding and encoding.lower() not in ("identity",):
             raise ValueError("Compressed audio downloads are not allowed.")
-        # Defense in depth if a proxy still injects encoding.
         if getattr(response, "raw", None) is not None:
             response.raw.decode_content = False
         cl = response.headers.get("Content-Length")
@@ -278,11 +259,10 @@ def _download_limited_once(
                 if "too large" in str(e):
                     raise
         buf = bytearray()
-        # Small reads so the wall-clock check runs often (slowloris / trickle).
+        # Small reads so the deadline check runs often (slowloris / trickle).
         while True:
             if time.monotonic() > deadline:
                 raise ValueError("Audio download timed out.")
-            # Shrink the underlying socket timeout toward the remaining budget.
             try:
                 _, read = _remaining_timeouts(deadline)
                 if getattr(response, "raw", None) is not None:
@@ -306,7 +286,57 @@ def _download_limited_once(
             raise ValueError("Audio download timed out.")
         return bytes(buf)
     finally:
-        _close_download_handles(box)
+        try:
+            if response is not None:
+                response.close()
+        except Exception:
+            pass
+        try:
+            session.close()
+        except Exception:
+            pass
+
+
+def _download_worker(
+    hostname: str,
+    port: int,
+    ip: str,
+    pinned_url: str,
+    max_seconds: float,
+    conn,
+) -> None:
+    """Child entrypoint — must be module-level for Windows spawn pickling."""
+    try:
+        target = SafeHttpsTarget(
+            hostname=hostname, port=port, ip=ip, pinned_url=pinned_url
+        )
+        deadline = time.monotonic() + float(max_seconds)
+        data = _download_body(target, deadline)
+        conn.send(("ok", data))
+    except Exception as exc:  # noqa: BLE001 — surface message to parent
+        conn.send(("err", str(exc) or "Audio download failed."))
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _kill_download_process(proc) -> None:
+    """Terminate then kill — threads cannot interrupt a stuck recv/get."""
+    if proc is None or not proc.is_alive():
+        return
+    try:
+        proc.terminate()
+    except Exception:
+        pass
+    proc.join(1.0)
+    if proc.is_alive():
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        proc.join(1.0)
 
 
 def download_limited(url: str) -> bytes:
@@ -315,44 +345,67 @@ def download_limited(url: str) -> bytes:
     DNS is resolved once and the TCP/TLS connection is pinned to that IP so a
     second lookup cannot retarget the request (DNS rebinding / parser mismatch).
 
-    The wall-clock budget covers the header phase inside session.get as well as
-    body reads: work runs in a daemon thread and is abandoned (sockets closed)
-    when MAX_DOWNLOAD_SECONDS elapses — per-recv timeouts alone cannot stop
-    slowloris that trickles under FETCH_READ_TIMEOUT_SECONDS.
+    The wall-clock budget covers TLS/headers and body reads. Fetch runs in a
+    child process so timeout can terminate/kill it — a daemon thread plus
+    cross-thread close() cannot interrupt session.get or a locked raw.read
+    when a trickling server resets per-recv timeouts forever.
 
     Untrusted hosts can advertise Content-Encoding bombs. Disable urllib3/requests
     auto-decoding so application size caps apply to wire bytes (CVE-2025-66471 /
     CVE-2025-66418). Prefer a patched urllib3 (>=2.6.0) as well.
     """
     target = resolve_public_https_target(url)
-    deadline = time.monotonic() + MAX_DOWNLOAD_SECONDS
-    box: dict[str, Any] = {
-        "data": None,
-        "error": None,
-        "session": None,
-        "response": None,
-    }
-
-    def _worker() -> None:
+    ctx = multiprocessing.get_context("spawn")
+    parent_conn, child_conn = ctx.Pipe(duplex=False)
+    proc = ctx.Process(
+        target=_download_worker,
+        args=(
+            target.hostname,
+            target.port,
+            target.ip,
+            target.pinned_url,
+            float(MAX_DOWNLOAD_SECONDS),
+            child_conn,
+        ),
+    )
+    try:
+        proc.start()
+    except Exception as exc:
         try:
-            box["data"] = _download_limited_once(target, deadline, box)
-        except Exception as exc:  # noqa: BLE001 — surface to caller thread
-            box["error"] = exc
+            child_conn.close()
+            parent_conn.close()
+        except Exception:
+            pass
+        raise ValueError("Audio download unavailable.") from exc
+    child_conn.close()
+    msg = None
+    try:
+        # Hard wall-clock: covers header phase with no connection handle yet.
+        if not parent_conn.poll(MAX_DOWNLOAD_SECONDS):
+            _kill_download_process(proc)
+            raise ValueError("Audio download timed out.")
+        try:
+            msg = parent_conn.recv()
+        except EOFError as exc:
+            raise ValueError("Audio download failed.") from exc
+    finally:
+        try:
+            parent_conn.close()
+        except Exception:
+            pass
+        _kill_download_process(proc)
 
-    thread = threading.Thread(target=_worker, name="download_limited", daemon=True)
-    thread.start()
-    # Hard join: covers TLS/headers inside session.get, not only body reads.
-    thread.join(MAX_DOWNLOAD_SECONDS)
-    if thread.is_alive():
-        # Unblock a stuck get/read so the worker can exit and free resources.
-        _close_download_handles(box)
-        thread.join(1.0)
-        raise ValueError("Audio download timed out.")
-    if box["error"] is not None:
-        raise box["error"]
-    if box["data"] is None:
-        raise ValueError("Audio download timed out.")
-    return box["data"]
+    if not msg or not isinstance(msg, tuple) or len(msg) < 2:
+        raise ValueError("Audio download failed.")
+    kind, payload = msg[0], msg[1]
+    if kind == "ok":
+        if not isinstance(payload, (bytes, bytearray)):
+            raise ValueError("Audio download failed.")
+        data = bytes(payload)
+        if len(data) > MAX_DOWNLOAD_BYTES:
+            raise ValueError("Audio file too large.")
+        return data
+    raise ValueError(str(payload) or "Audio download failed.")
 
 
 def _atomic_rate_bump(key: str, limit: int, window: int) -> bool:
