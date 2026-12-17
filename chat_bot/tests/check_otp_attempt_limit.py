@@ -75,17 +75,24 @@ sys.modules.setdefault("django", ModuleType("django"))
 
 from chat_bot.Helper.verified_patient import (  # noqa: E402
     MAX_OTP_ATTEMPTS,
+    MAX_OTP_EMAIL_PER_HOUR_GLOBAL,
+    MAX_OTP_EMAIL_PER_PRACTICE_PER_HOUR,
     MAX_OTP_RECIPIENT_FAILURES,
     MAX_OTP_RECIPIENT_FAILURES_LIFETIME,
+    MAX_OTP_RECIPIENT_GUESSES_HOURLY,
     MAX_OTP_SENDS,
     MAX_OTP_SENDS_PER_IP,
+    MAX_OTP_SENDS_PER_RECIPIENT,
+    MAX_OTP_SENDS_PER_RECIPIENT_HOURLY,
     MAX_OTP_SMS_PER_HOUR_GLOBAL,
     MAX_OTP_SMS_PER_PRACTICE_PER_HOUR,
     OTP_CODE_DIGITS,
     OTP_RECIPIENT_FAILURE_TTL_SECONDS,
+    OTP_RECIPIENT_GUESSES_HOURLY_SECONDS,
     OTP_RECIPIENT_IP_LIFETIME_TTL_SECONDS,
     OTP_RECIPIENT_LIFETIME_TTL_SECONDS,
     _otp_attempt_keys,
+    _otp_recipient_guesses_hourly_key,
     _otp_recipient_ip_lifetime_key,
     clear_otp_failures,
     generate_otp_code,
@@ -153,7 +160,14 @@ assert MAX_OTP_RECIPIENT_FAILURES > MAX_OTP_ATTEMPTS
 assert MAX_OTP_RECIPIENT_FAILURES_LIFETIME > MAX_OTP_RECIPIENT_FAILURES
 assert MAX_OTP_SMS_PER_PRACTICE_PER_HOUR >= MAX_OTP_SENDS
 assert MAX_OTP_SMS_PER_HOUR_GLOBAL >= MAX_OTP_SMS_PER_PRACTICE_PER_HOUR
+assert MAX_OTP_EMAIL_PER_PRACTICE_PER_HOUR >= MAX_OTP_SENDS
+assert MAX_OTP_EMAIL_PER_HOUR_GLOBAL >= MAX_OTP_EMAIL_PER_PRACTICE_PER_HOUR
+assert MAX_OTP_SENDS_PER_RECIPIENT_HOURLY >= MAX_OTP_SENDS_PER_RECIPIENT
+assert MAX_OTP_RECIPIENT_GUESSES_HOURLY >= MAX_OTP_ATTEMPTS
+assert OTP_RECIPIENT_GUESSES_HOURLY_SECONDS <= 60 * 60
 assert OTP_CODE_DIGITS >= 6
+# Guess budget must stay far below 6-digit keyspace.
+assert MAX_OTP_RECIPIENT_GUESSES_HOURLY * 24 < 10 ** OTP_CODE_DIGITS // 100
 assert sms_destination_allowed("+15551234567")
 assert not sms_destination_allowed("+18005551212"), "FAIL: toll-free SMS must be blocked"
 assert not sms_destination_allowed("+18095551212"), "FAIL: high-cost NANP SMS must be blocked"
@@ -161,7 +175,7 @@ assert otp_code_is_well_formed(generate_otp_code())
 assert not otp_code_is_well_formed("1234")
 assert not otp_code_is_well_formed("1234567")
 
-# Contact-only failure lockouts (and decade variants) must stay gone.
+# Multi-day / decade recipient-global lockouts must stay gone.
 import chat_bot.Helper.verified_patient as _vp
 
 assert not hasattr(_vp, "MAX_OTP_RECIPIENT_FAILURES_GLOBAL")
@@ -172,7 +186,8 @@ assert not hasattr(_vp, "_otp_recipient_global_daily_key")
 assert not hasattr(_vp, "_otp_recipient_global_rolling_key")
 assert not hasattr(_vp, "_otp_recipient_global_lifetime_key")
 assert not hasattr(_vp, "_otp_recipient_cumulative_key")
-assert not hasattr(_vp, "_recipient_global_failures_at_cap")
+assert hasattr(_vp, "MAX_OTP_RECIPIENT_GUESSES_HOURLY")
+assert hasattr(_vp, "MAX_OTP_SENDS_PER_RECIPIENT")
 
 # Attacker IP exhaustion must not alone block the owner on another IP.
 _store.clear()
@@ -217,13 +232,13 @@ assert otp_send_blocked(
     attacker, och, client_ip="203.0.113.9"
 ), "FAIL: attacker IP should remain send-blocked after burning budget"
 
-# Rotating IPs must NOT create a contact-only lockout that blocks the owner.
+# Rotating IPs must hit the short recipient-hourly guess budget (enumeration bound).
 _store.clear()
 _cache_data.clear()
 sid_rot = "visitor-rot"
 email = "enumerate@example.com"
 allowed_rot = 0
-for i in range(MAX_OTP_RECIPIENT_FAILURES_LIFETIME + 20):
+for i in range(MAX_OTP_RECIPIENT_GUESSES_HOURLY + 20):
     remember_otp_challenge(
         sid_rot, phone="", email=email, is_sms=False, is_email=True,
         bot_id="bot-1",
@@ -242,12 +257,12 @@ for i in range(MAX_OTP_RECIPIENT_FAILURES_LIFETIME + 20):
         continue
     break
 assert (
-    allowed_rot == MAX_OTP_RECIPIENT_FAILURES_LIFETIME + 20
+    allowed_rot == MAX_OTP_RECIPIENT_GUESSES_HOURLY
 ), (
-    "FAIL: rotating-IP guesses must not hit a contact-only hard cap; "
+    f"FAIL: expected {MAX_OTP_RECIPIENT_GUESSES_HOURLY} hourly recipient guesses, "
     f"got {allowed_rot}"
 )
-# Owner on a fresh IP can still receive and attempt OTP.
+# Owner can still request a new code (send not gated by guess hourly).
 remember_otp_challenge(
     "visitor-owner-rot",
     phone="",
@@ -261,15 +276,16 @@ och_rot = get_otp_challenge("visitor-owner-rot")
 assert not otp_send_blocked(
     "visitor-owner-rot", och_rot, client_ip="198.51.100.200"
 ), "FAIL: owner send blocked after third-party rotating-IP guesses"
+# Validate remains capped for the short hourly window (enumeration bound).
 ok, _ = reserve_otp_attempt(
     "visitor-owner-rot",
     "practice",
     challenge=och_rot,
     client_ip="198.51.100.200",
 )
-assert ok, "FAIL: owner validate blocked after third-party rotating-IP guesses"
+assert not ok, "FAIL: recipient-hourly guess cap missing across IPs"
 
-# clear_otp_failures keeps per-IP rolling; clears daily IP + per-code.
+# clear_otp_failures keeps per-IP rolling; clears daily IP + per-code + hourly recipient.
 _store.clear()
 _cache_data.clear()
 remember_otp_challenge(
@@ -285,9 +301,14 @@ for _ in range(3):
     assert ok
     ch = live or ch
 life_key = _otp_recipient_ip_lifetime_key(ch, "198.51.100.4")
+g_hour = _otp_recipient_guesses_hourly_key(ch)
 assert int(_cache_data.get(life_key) or 0) == 3
+assert int(_cache_data.get(g_hour) or 0) == 3
 clear_otp_failures(sid, "practice", challenge=ch, client_ip="198.51.100.4")
 assert int(_cache_data.get(life_key) or 0) == 3, "FAIL: IP rolling budget wiped on success"
+assert g_hour not in _cache_data or int(_cache_data.get(g_hour) or 0) == 0, (
+    "FAIL: recipient-hourly guesses not cleared on success"
+)
 
 # reserve_otp_send must consume budget before CB_SendOTP (no check-then-record race).
 _store.clear()
@@ -304,7 +325,7 @@ assert not reserve_otp_send(
     "sess-send", send_ch, client_ip="203.0.113.77"
 ), "FAIL: concurrent-style sends exceeded MAX_OTP_SENDS after reservation"
 
-# Contact-only send caps must stay gone (third-party must not burn owner budget).
+# Recipient-wide send cap bounds code issuance across rotating IPs/sessions.
 _store.clear()
 _cache_data.clear()
 send_victim = {
@@ -313,20 +334,46 @@ send_victim = {
     "phone": "5553334444",
     "email": "",
 }
-for i in range(MAX_OTP_SENDS + 2):
+for i in range(MAX_OTP_SENDS_PER_RECIPIENT):
     assert reserve_otp_send(
         f"sess-r-{i}",
         send_victim,
         client_ip=f"198.51.100.{i + 1}",
         practice="practice-a",
     ), i
-# Owner on a fresh IP/session can still send (no contact-only lockout).
-assert reserve_otp_send(
+assert not reserve_otp_send(
     "sess-owner",
     send_victim,
     client_ip="203.0.113.55",
     practice="practice-a",
-), "FAIL: contact-only send lockout blocks owner"
+), "FAIL: recipient-wide OTP send cap missing across IPs"
+
+# Email OTP has practice/global aggregate caps (not SMS-only).
+_store.clear()
+_cache_data.clear()
+for i in range(MAX_OTP_EMAIL_PER_PRACTICE_PER_HOUR):
+    assert reserve_otp_send(
+        f"sess-e-{i}",
+        {
+            "is_sms": False,
+            "is_email": True,
+            "phone": "",
+            "email": f"user{i}@example.com",
+        },
+        client_ip=f"198.51.100.{(i % 200) + 1}",
+        practice="practice-email",
+    ), i
+assert not reserve_otp_send(
+    "sess-e-extra",
+    {
+        "is_sms": False,
+        "is_email": True,
+        "phone": "",
+        "email": "extra@example.com",
+    },
+    client_ip="203.0.113.44",
+    practice="practice-email",
+), "FAIL: practice email OTP budget missing"
 
 # Rotating recipients still hits the IP-wide send cap (SMS-pumping defence).
 _store.clear()
@@ -401,17 +448,22 @@ assert val.find("reserve_otp_attempt(") < val.find('f"{base_url}CB_ValidateOTP"'
 vp = (ROOT / "Helper" / "verified_patient.py").read_text(encoding="utf-8", errors="replace")
 code = "\n".join(line for line in vp.splitlines() if not line.lstrip().startswith("#"))
 assert "otp_fail_recipient_ip_lifetime:" in code
+assert "otp_fail_recipient_hourly:" in code
 assert "otp_fail_recipient_daily:" not in code
 assert "otp_fail_recipient_rolling:" not in code
 assert "otp_fail_recipient_cumulative:" not in code
 assert "otp_fail_recipient_lifetime:" not in code
 assert "MAX_OTP_RECIPIENT_FAILURES_GLOBAL" not in code
 assert "MAX_OTP_RECIPIENT_FAILURES_CUMULATIVE" not in code
-assert "_recipient_global_failures_at_cap" not in code
 assert "10 * 365" not in code and "10*365" not in code
+assert "otp_send_recipient:" in code
+assert "otp_send_recipient_hourly:" in code
 assert "otp_send_practice:" in code
 assert "otp_send_sms_global" in code
-assert "MAX_OTP_SENDS_PER_RECIPIENT" not in code
+assert "otp_send_email_practice:" in code
+assert "otp_send_email_global" in code
+assert "MAX_OTP_SENDS_PER_RECIPIENT" in code
+assert "MAX_OTP_RECIPIENT_GUESSES_HOURLY" in code
 assert "OTP_CODE_DIGITS" in code
 assert "def reserve_otp_send" in code
 assert "def generate_otp_code" in code
@@ -419,6 +471,6 @@ assert "def sms_destination_allowed" in code
 assert "otp_send_ip:" in code
 assert "clear_otp_challenge(session_id)" in code
 print(
-    "OK: OTP uses 6-digit keyspace + IP-scoped caps + SMS budgets "
-    "(no contact-only send/failure lockout)"
+    "OK: OTP uses 6-digit keyspace + recipient send/guess caps + "
+    "SMS/email budgets (no multi-day contact lockout)"
 )

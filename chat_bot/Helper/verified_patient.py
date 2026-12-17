@@ -576,26 +576,31 @@ MAX_OTP_ATTEMPTS = 5
 MAX_OTP_RECIPIENT_FAILURES = 8
 OTP_RECIPIENT_FAILURE_TTL_SECONDS = 24 * 60 * 60
 # Rolling per (recipient, IP) budget — short TTL so one IP cannot burn forever.
-# Contact-only hard caps are intentionally omitted: an outsider who knows only
-# the phone/email must not be able to block the owner from receiving or using
-# OTP. Enumeration resistance comes from OTP_CODE_DIGITS + these IP-scoped caps
-# + short send windows (not a recipient-global failure lockout).
 MAX_OTP_RECIPIENT_FAILURES_LIFETIME = 15
 OTP_RECIPIENT_IP_LIFETIME_TTL_SECONDS = 7 * 24 * 60 * 60  # 7 days
 # Back-compat alias (tests / older imports).
 OTP_RECIPIENT_LIFETIME_TTL_SECONDS = OTP_RECIPIENT_IP_LIFETIME_TTL_SECONDS
+# Recipient-wide *hourly* guess budget (no IP). Bounds rotating-IP enumeration
+# of a 6-digit code. Short TTL only — not a multi-day contact lockout.
+MAX_OTP_RECIPIENT_GUESSES_HOURLY = 20
+OTP_RECIPIENT_GUESSES_HOURLY_SECONDS = 60 * 60
 MAX_OTP_SENDS = 3
 OTP_SEND_WINDOW_SECONDS = 15 * 60
+# Recipient-wide code issuance — independent of attacker-rotated IP/session.
+# Short windows only (15m + 1h); multi-day contact lockouts stay gone.
+MAX_OTP_SENDS_PER_RECIPIENT = 3
+MAX_OTP_SENDS_PER_RECIPIENT_HOURLY = 6
+OTP_SEND_RECIPIENT_HOURLY_SECONDS = 60 * 60
 # Caps not tied to recipient — stop SMS-pumping via rotating destinations / reminted JWTs.
-# Contact-only send caps are intentionally omitted: a third party who knows the
-# phone/email must not burn the owner's receive budget (same rule as failures).
 MAX_OTP_SENDS_PER_SESSION = 5
 MAX_OTP_SENDS_PER_IP = 10
-# Tenant + global SMS budgets — attacker-controlled IP/session/recipient alone
-# must not allow uncapped billable SMS to arbitrary NANP destinations.
+# Tenant + global channel budgets — IP/session alone must not allow uncapped OTP.
 MAX_OTP_SMS_PER_PRACTICE_PER_HOUR = 30
 MAX_OTP_SMS_PER_HOUR_GLOBAL = 200
+MAX_OTP_EMAIL_PER_PRACTICE_PER_HOUR = 30
+MAX_OTP_EMAIL_PER_HOUR_GLOBAL = 200
 OTP_SMS_BUDGET_WINDOW_SECONDS = 60 * 60
+OTP_EMAIL_BUDGET_WINDOW_SECONDS = 60 * 60
 # +1 NANP NPAs commonly used for high-cost / premium SMS termination.
 _BLOCKED_NANP_NPA = frozenset(
     {
@@ -657,6 +662,22 @@ def _otp_send_practice_key(practice: str) -> str:
 
 def _otp_send_global_sms_key() -> str:
     return "otp_send_sms_global"
+
+
+def _otp_send_email_practice_key(practice: str) -> str:
+    return f"otp_send_email_practice:{(practice or '').strip() or 'unknown'}"
+
+
+def _otp_send_global_email_key() -> str:
+    return "otp_send_email_global"
+
+
+def _otp_send_recipient_hourly_key(challenge: dict[str, Any]) -> str:
+    return f"otp_send_recipient_hourly:{otp_recipient_key(challenge)}"
+
+
+def _otp_recipient_guesses_hourly_key(challenge: dict[str, Any]) -> str:
+    return f"otp_fail_recipient_hourly:{otp_recipient_key(challenge)}"
 
 
 def _otp_recipient_ip_daily_key(challenge: dict[str, Any], client_ip: str) -> str:
@@ -781,6 +802,15 @@ def _recipient_ip_failures_at_cap(
     )
 
 
+def _recipient_guesses_hourly_at_cap(challenge: dict[str, Any]) -> bool:
+    from django.core.cache import cache
+
+    return (
+        int(cache.get(_otp_recipient_guesses_hourly_key(challenge)) or 0)
+        >= MAX_OTP_RECIPIENT_GUESSES_HOURLY
+    )
+
+
 def otp_attempts_blocked(
     session_id: str,
     practice: str,
@@ -801,6 +831,8 @@ def otp_attempts_blocked(
     code_used = int(cache.get(_otp_code_failure_key(session_id, challenge)) or 0)
     if code_used >= MAX_OTP_ATTEMPTS or _challenge_fail_count(challenge) >= MAX_OTP_ATTEMPTS:
         return True
+    if _recipient_guesses_hourly_at_cap(challenge):
+        return True
     return _recipient_ip_failures_at_cap(challenge, client_ip or "unknown")
 
 
@@ -815,8 +847,8 @@ def reserve_otp_attempt(
     """
     Atomically consume one guess slot before calling CB_ValidateOTP.
 
-    Budgets: per-code and per (recipient, IP) only. Contact-only failure
-    counters are not used — a third party must not lock the owner out of OTP.
+    Budgets: per-code, per (recipient, IP), and recipient-wide hourly (bounds
+    rotating-IP enumeration). Hourly recipient guess TTL is 1h — not multi-day.
     Per-IP rolling counters are not cleared on success.
     """
     del practice
@@ -841,6 +873,10 @@ def reserve_otp_attempt(
         _otp_recipient_ip_lifetime_key(live, ip),
         OTP_RECIPIENT_IP_LIFETIME_TTL_SECONDS,
     )
+    hourly_global = _bump_counter(
+        _otp_recipient_guesses_hourly_key(live),
+        OTP_RECIPIENT_GUESSES_HOURLY_SECONDS,
+    )
     code_count = _bump_counter(
         _otp_code_failure_key(session_id, live),
         OTP_RECIPIENT_FAILURE_TTL_SECONDS,
@@ -853,6 +889,7 @@ def reserve_otp_attempt(
         code_count > MAX_OTP_ATTEMPTS
         or daily_count > MAX_OTP_RECIPIENT_FAILURES
         or lifetime_count > MAX_OTP_RECIPIENT_FAILURES_LIFETIME
+        or hourly_global > MAX_OTP_RECIPIENT_GUESSES_HOURLY
     ):
         clear_otp_challenge(session_id)
         return False, None
@@ -899,8 +936,8 @@ def clear_otp_failures(
     """
     Clear per-code / daily IP counters after a successful OTP.
 
-    Does not clear per-IP rolling budgets (an attacker IP that already
-    burned guesses stays throttled even after the owner succeeds elsewhere).
+    Clears the short recipient-hourly guess counter so a verified owner recovers.
+    Does not clear per-IP rolling or recipient send budgets.
     """
     from django.core.cache import cache
 
@@ -914,6 +951,11 @@ def clear_otp_failures(
         client_ip=client_ip or "unknown",
     ):
         cache.delete(key)
+    if challenge:
+        try:
+            cache.delete(_otp_recipient_guesses_hourly_key(challenge))
+        except ValueError:
+            pass
 
 
 def otp_send_blocked(
@@ -934,9 +976,16 @@ def otp_send_blocked(
         client_ip = _client_ip_from_request(request)
     ip = _normalize_client_ip(client_ip)
     # Attacker who already burned failure budget from this IP cannot keep
-    # requesting codes for the same victim; the owner on another IP still can.
-    # Contact-only send caps must not block the owner (third-party lockout).
+    # requesting codes for the same victim; the owner on another IP still can
+    # unless the short recipient-wide send windows are exhausted.
     if _recipient_ip_failures_at_cap(challenge, ip):
+        return True
+    if int(cache.get(_otp_send_recipient_global_key(challenge)) or 0) >= MAX_OTP_SENDS_PER_RECIPIENT:
+        return True
+    if (
+        int(cache.get(_otp_send_recipient_hourly_key(challenge)) or 0)
+        >= MAX_OTP_SENDS_PER_RECIPIENT_HOURLY
+    ):
         return True
     if int(cache.get(_otp_send_ip_key(challenge, ip)) or 0) >= MAX_OTP_SENDS:
         return True
@@ -952,6 +1001,14 @@ def otp_send_blocked(
             return True
         if int(cache.get(_otp_send_global_sms_key()) or 0) >= MAX_OTP_SMS_PER_HOUR_GLOBAL:
             return True
+    if challenge.get("is_email"):
+        if (
+            int(cache.get(_otp_send_email_practice_key(practice)) or 0)
+            >= MAX_OTP_EMAIL_PER_PRACTICE_PER_HOUR
+        ):
+            return True
+        if int(cache.get(_otp_send_global_email_key()) or 0) >= MAX_OTP_EMAIL_PER_HOUR_GLOBAL:
+            return True
     return False
 
 
@@ -966,14 +1023,13 @@ def reserve_otp_send(
     """
     Atomically consume one OTP-send slot before calling CB_SendOTP.
 
-    Budgets: per (recipient, IP), session, IP, and for SMS also practice +
-    global. No contact-only send cap — third parties must not burn the owner's
-    receive budget. Check destination with sms_destination_allowed before call.
+    Budgets include recipient-wide short windows (15m + 1h) so rotating IP /
+    session cannot mint unbounded codes against one contact, plus channel
+    practice/global caps for SMS and email.
     """
     if request is not None and not client_ip:
         client_ip = _client_ip_from_request(request)
     ip = _normalize_client_ip(client_ip)
-    # IP-scoped failure throttle only — never a contact-only lockout.
     if _recipient_ip_failures_at_cap(challenge, ip):
         return False
     if challenge.get("is_sms") and not sms_destination_allowed(
@@ -981,6 +1037,13 @@ def reserve_otp_send(
     ):
         return False
 
+    recipient_count = _bump_counter(
+        _otp_send_recipient_global_key(challenge), OTP_SEND_WINDOW_SECONDS
+    )
+    recipient_hourly = _bump_counter(
+        _otp_send_recipient_hourly_key(challenge),
+        OTP_SEND_RECIPIENT_HOURLY_SECONDS,
+    )
     recipient_ip_count = _bump_counter(
         _otp_send_ip_key(challenge, ip), OTP_SEND_WINDOW_SECONDS
     )
@@ -993,26 +1056,44 @@ def reserve_otp_send(
     )
     ip_count = _bump_counter(_otp_send_ip_global_key(ip), OTP_SEND_WINDOW_SECONDS)
 
-    practice_count = 0
+    practice_sms = 0
     global_sms = 0
+    practice_email = 0
+    global_email = 0
     if challenge.get("is_sms"):
-        practice_count = _bump_counter(
+        practice_sms = _bump_counter(
             _otp_send_practice_key(practice), OTP_SMS_BUDGET_WINDOW_SECONDS
         )
         global_sms = _bump_counter(
             _otp_send_global_sms_key(), OTP_SMS_BUDGET_WINDOW_SECONDS
         )
+    if challenge.get("is_email"):
+        practice_email = _bump_counter(
+            _otp_send_email_practice_key(practice), OTP_EMAIL_BUDGET_WINDOW_SECONDS
+        )
+        global_email = _bump_counter(
+            _otp_send_global_email_key(), OTP_EMAIL_BUDGET_WINDOW_SECONDS
+        )
 
     if (
-        recipient_ip_count > MAX_OTP_SENDS
+        recipient_count > MAX_OTP_SENDS_PER_RECIPIENT
+        or recipient_hourly > MAX_OTP_SENDS_PER_RECIPIENT_HOURLY
+        or recipient_ip_count > MAX_OTP_SENDS
         or any(c > MAX_OTP_SENDS for c in session_recipient_counts)
         or session_count > MAX_OTP_SENDS_PER_SESSION
         or ip_count > MAX_OTP_SENDS_PER_IP
         or (
             challenge.get("is_sms")
             and (
-                practice_count > MAX_OTP_SMS_PER_PRACTICE_PER_HOUR
+                practice_sms > MAX_OTP_SMS_PER_PRACTICE_PER_HOUR
                 or global_sms > MAX_OTP_SMS_PER_HOUR_GLOBAL
+            )
+        )
+        or (
+            challenge.get("is_email")
+            and (
+                practice_email > MAX_OTP_EMAIL_PER_PRACTICE_PER_HOUR
+                or global_email > MAX_OTP_EMAIL_PER_HOUR_GLOBAL
             )
         )
     ):
