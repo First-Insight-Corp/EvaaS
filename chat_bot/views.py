@@ -4060,6 +4060,7 @@ def get_customer_id_from_details(request):
             bind_verified_patient,
             get_otp_bound_lookup_fields,
             bot_id_from_path,
+            sanitize_customer_lookup_response,
         )
         bot_id = bot_id_from_path(path)
         if not identity_matches_request(session_id, practice, data, bot_id=bot_id):
@@ -4105,9 +4106,14 @@ def get_customer_id_from_details(request):
             response.raise_for_status()
             try:
                 response_data = response.json()
-                # assigning customerId here
-                # customer_id = response_data.customerId;
-                customer_id = response_data.get('customerId')
+                # Contact-mismatch (matched:false) must look like new-patient —
+                # a dedicated body is a name+DOB existence oracle.
+                safe_body, allow_bind = sanitize_customer_lookup_response(
+                    response_data
+                )
+                if not allow_bind:
+                    return JsonResponse(safe_body)
+                customer_id = safe_body.get("customerId")
                 # Do not write customer_id_{tab_id}: tab_id is client-controlled,
                 # never read back, and filled the shared Redis hash (session DoS).
                 # Customer id is retained only via bind_verified_patient below.
@@ -4115,7 +4121,7 @@ def get_customer_id_from_details(request):
                 # is current after a concurrent OTP for another bot.
                 if not bind_verified_patient(
                     session_id,
-                    response_data.get("patientNumber"),
+                    safe_body.get("patientNumber"),
                     customer_id,
                     bot_id=bound.get("bot_id") or bot_id,
                     identity_id=bound["identity_id"],
@@ -4126,7 +4132,7 @@ def get_customer_id_from_details(request):
                     )
             except ValueError:
                 return JsonResponse({"error": "Failed to parse JSON response."}, status=500)
-            return JsonResponse(response_data)
+            return JsonResponse(safe_body)
         except requests.exceptions.RequestException as e:
             print(f"API call failed: {e}")
             return JsonResponse({"error": "Failed to connect to API."}, status=500)
@@ -4154,8 +4160,10 @@ def get_customer_id_from_details_for_evaas(request):
     )
     from chat_bot.Helper.verified_patient import (
         bot_id_from_path,
+        customer_lookup_contact_mismatch,
         get_otp_bound_lookup_fields,
         get_verified_identity,
+        new_patient_lookup_response,
     )
 
     # Guest JWTs remint freely — throttle CreateOrGetCustomer by visitor + IP.
@@ -4292,17 +4300,24 @@ def get_customer_id_from_details_for_evaas(request):
         except ValueError:
             return JsonResponse({"error": "Failed to parse JSON response."}, status=500)
 
-        # Return only fields the widget needs — do not echo full upstream
-        # (role/existence oracle beyond practicePersonType for the welcome copy).
-        person_type = (
-            upstream.get("practicePersonType")
-            or practice_person_type
-            or "patient"
-        )
+        # Contact-mismatch must not become a distinct matched:false body — that
+        # is a name+DOB existence oracle vs no-record / new-customer.
+        mismatch = customer_lookup_contact_mismatch(upstream)
+        person_type = practice_person_type or "patient"
+        if not mismatch:
+            person_type = (
+                upstream.get("practicePersonType")
+                or practice_person_type
+                or "patient"
+            )
+        # Return only fields the widget needs — never echo matched / full upstream.
         safe = {
             "practicePersonType": person_type,
             "identityBound": bool(verified_guid or otp_identity),
         }
+        if mismatch:
+            # Same customer/patient fields as the non-EVAA new-patient collapse.
+            safe.update(new_patient_lookup_response())
         if verified_guid:
             safe["userGuid"] = verified_guid
         return JsonResponse(safe)

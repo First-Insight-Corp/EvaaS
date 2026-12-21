@@ -611,6 +611,58 @@ def get_otp_bound_lookup_fields(
     }
 
 
+def customer_lookup_contact_mismatch(response_data: Any) -> bool:
+    """
+    True when upstream found a patient by demographics but the OTP contact
+    did not match — historically surfaced as matched: false.
+    """
+    if not isinstance(response_data, dict):
+        return False
+    if "matched" not in response_data:
+        return False
+    matched = response_data.get("matched")
+    if matched is False:
+        return True
+    if isinstance(matched, (int, float)) and matched == 0:
+        return True
+    if isinstance(matched, str) and matched.strip().lower() in ("false", "0", "no"):
+        return True
+    return False
+
+
+def new_patient_lookup_response() -> dict[str, Any]:
+    """
+    Client body for no-record / new-customer / contact-mismatch.
+
+    Contact mismatch must use this same shape — a dedicated matched:false body
+    is an existence oracle for name+DOB against the practice.
+    """
+    return {
+        "customerId": "0",
+        "patientNumber": None,
+        "isNewPatient": True,
+    }
+
+
+def sanitize_customer_lookup_response(
+    response_data: Any,
+) -> tuple[dict[str, Any], bool]:
+    """
+    Normalize CB_GetCustomerIdFromDetails (and similar) for the widget.
+
+    Returns (client_body, allow_bind). Contact-mismatch responses are rewritten
+    to the new-patient body and must not bind patient/customer ids.
+    """
+    if not isinstance(response_data, dict):
+        return new_patient_lookup_response(), False
+    if customer_lookup_contact_mismatch(response_data):
+        return new_patient_lookup_response(), False
+    out = dict(response_data)
+    # Never echo matched — even true would teach clients to key on the field.
+    out.pop("matched", None)
+    return out, True
+
+
 def bind_verified_patient(
     session_id: str,
     patient_id: Any,
