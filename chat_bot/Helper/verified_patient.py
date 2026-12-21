@@ -51,11 +51,11 @@ def _norm_phone(phone: Optional[str]) -> str:
 
 def _norm_email(email: Optional[str]) -> str:
     """
-    Canonical mailbox form for OTP identity and recipient-wide rate limits.
+    Contact form for OTP identity / proved email.
 
-    Whitespace-trim + lowercase alone is not enough: local+tag@domain and
-    local@domain deliver to the same mailbox at most providers, and must share
-    one send/guess budget. Gmail/Googlemail also ignore dots in the local part.
+    Only whitespace-trim + lowercase. Do not strip plus-tags or Gmail dots here —
+    those collapse aliases that were never submitted for delivery, and must not
+    become the address OTP is treated as having proved.
     """
     if not email or str(email).strip().lower() in ("", "na"):
         return ""
@@ -65,18 +65,52 @@ def _norm_email(email: Optional[str]) -> str:
     local, _, domain = addr.partition("@")
     if not local or not domain:
         return ""
-    # RFC 5233 subaddressing — everything after + is a tag, not a new mailbox.
+    return f"{local}@{domain}"
+
+
+def _email_mailbox_key(email: Optional[str]) -> str:
+    """
+    Deliverable-mailbox key for recipient-wide OTP send/guess budgets only.
+
+    local+tag@domain and local@domain share one budget; Gmail/Googlemail ignore
+    dots in the local part. Never use this as the proved OTP identity email.
+    """
+    addr = _norm_email(email)
+    if not addr or "@" not in addr:
+        return addr
+    local, _, domain = addr.partition("@")
+    if not local or not domain:
+        return ""
+    # RFC 5233 subaddressing — tag is not a separate mailbox for rate limits.
     if "+" in local:
         local = local.split("+", 1)[0]
     if not local:
         return ""
-    # Gmail treats dots as insignificant and googlemail.com as gmail.com.
     if domain in ("gmail.com", "googlemail.com"):
         local = local.replace(".", "")
         domain = "gmail.com"
         if not local:
             return ""
     return f"{local}@{domain}"
+
+
+def require_single_mailbox_email(email: Optional[str]) -> str:
+    """
+    OTP may only target one unambiguous mailbox.
+
+    Plus-aliases (local+tag@domain) are rejected: delivery may go to a mailbox
+    the submitter controls while identity matching previously claimed the
+    base address after _norm_email stripped the tag.
+    """
+    proved = _norm_email(email)
+    if not proved or "@" not in proved:
+        raise ValueError("Valid email required for OTP")
+    local, _, _domain = proved.partition("@")
+    if "+" in local:
+        raise ValueError(
+            "Email address must be a single mailbox (plus-aliases are not allowed)"
+        )
+    return proved
 
 
 def _norm_name(value: Optional[str]) -> str:
@@ -223,14 +257,17 @@ def select_single_otp_channel(
     phone_raw = (phone or "").strip()
     email_raw = (email or "").strip()
     phone_ok = bool(phone_raw and phone_raw.lower() != "na" and _norm_phone(phone_raw))
-    email_ok = bool(email_raw and email_raw.lower() != "na" and _norm_email(email_raw))
+    email_ok = bool(
+        email_raw and email_raw.lower() != "na" and _norm_email(email_raw)
+    )
     if phone_ok and email_ok:
         raise ValueError("Send OTP to exactly one of phone or email")
     if not phone_ok and not email_ok:
         raise ValueError("Phone or email required for OTP")
     if phone_ok:
         return True, False, phone_raw, ""
-    return False, True, "", email_raw
+    # Reject plus-aliases before delivery — proved identity must match submission.
+    return False, True, "", require_single_mailbox_email(email_raw)
 
 
 def remember_otp_challenge(
@@ -255,7 +292,9 @@ def remember_otp_challenge(
     if bool(is_sms) == bool(is_email):
         raise ValueError("OTP challenge must target exactly one channel")
     phone_n = _norm_phone(phone) if is_sms else ""
-    email_n = _norm_email(email) if is_email else ""
+    # Identity email is the single mailbox submitted for delivery — not a
+    # rate-limit collapse of plus-tags / Gmail dots.
+    email_n = require_single_mailbox_email(email) if is_email else ""
     if is_sms and not phone_n:
         raise ValueError("OTP challenge requires a phone recipient")
     if is_email and not email_n:
@@ -264,11 +303,11 @@ def remember_otp_challenge(
         session_id,
         OTP_CHALLENGE_KEY,
         {
-            # Normalized forms for identity binding; raw for backend validate.
+            # Identity forms for binding; recipient_* for backend validate/send.
             "phone": phone_n,
             "email": email_n,
             "recipient_phone": (phone or "").strip() if is_sms else "",
-            "recipient_email": (email or "").strip() if is_email else "",
+            "recipient_email": email_n if is_email else "",
             "is_sms": bool(is_sms),
             "is_email": bool(is_email),
             "bot_id": str(bot_id),
@@ -734,11 +773,13 @@ def otp_code_is_well_formed(otp: Any) -> bool:
 
 
 def otp_recipient_key(challenge: dict[str, Any]) -> str:
-    """Stable lockout key from the recipients the code was actually delivered to."""
+    """Stable lockout key from the mailbox the code targets (alias-collapsed)."""
     if challenge.get("is_sms") and challenge.get("phone"):
         return f"phone:{challenge['phone']}"
     if challenge.get("is_email") and challenge.get("email"):
-        return f"email:{challenge['email']}"
+        # Budgets share one key across plus-tag / Gmail-dot variants; identity
+        # still stores the exact single mailbox from require_single_mailbox_email.
+        return f"email:{_email_mailbox_key(challenge['email'])}"
     raise ValueError("OTP challenge has no recipient")
 
 

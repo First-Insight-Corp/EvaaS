@@ -107,22 +107,23 @@ practice = "demo"
 bot = "bot-1"
 assert vp.get_otp_bound_email(sid, practice, bot_id=bot) is None
 assert vp.deny_unbound_email(sid, practice, bot_id=bot) is not None
-fake.set(
-    sid,
-    vp.VERIFIED_IDENTITY_KEY,
-    {
-        "practice": practice,
-        "bot_id": bot,
-        "account_id": "acct",
-        "phone": "",
-        "email": "patient@example.com",
-        "first_name": "a",
-        "last_name": "b",
-        "dob": "2000-01-01",
-        "patient_id": None,
-        "customer_id": None,
-    },
-)
+import time as _time
+
+_live = {
+    "practice": practice,
+    "bot_id": bot,
+    "account_id": "acct",
+    "identity_id": "id-email-1",
+    "verified_at": _time.time(),
+    "phone": "",
+    "email": "patient@example.com",
+    "first_name": "a",
+    "last_name": "b",
+    "dob": "2000-01-01",
+    "patient_id": None,
+    "customer_id": None,
+}
+fake.set(sid, vp.VERIFIED_IDENTITY_KEY, _live)
 assert vp.get_otp_bound_email(sid, practice, bot_id=bot) == "patient@example.com"
 assert vp.get_otp_bound_email(sid, practice, bot_id="other") is None
 # Phone-only identity cannot send email transcription.
@@ -133,6 +134,8 @@ fake.set(
         "practice": practice,
         "bot_id": bot,
         "account_id": "acct",
+        "identity_id": "id-phone-1",
+        "verified_at": _time.time(),
         "phone": "5551234567",
         "email": "",
         "first_name": "a",

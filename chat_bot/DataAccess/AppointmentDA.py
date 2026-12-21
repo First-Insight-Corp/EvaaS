@@ -437,7 +437,9 @@ def send_otp_api(request, session_id) -> JsonResponse:
     if not account_id:
         return JsonResponse({"error": "Vendor not found."}, status=400)
 
-    # Preview challenge recipients for send-rate limits (same shape as remember_otp_challenge).
+    # Preview challenge recipients for send-rate limits. Email here is the
+    # single mailbox from select_single_otp_channel; otp_recipient_key collapses
+    # alias forms for shared budgets without rewriting the proved identity.
     send_challenge = {
         "phone": _norm_phone(phone_number) if is_sms else "",
         "email": _norm_email(email_id) if is_email else "",
