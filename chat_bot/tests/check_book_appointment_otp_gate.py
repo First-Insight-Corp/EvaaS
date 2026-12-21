@@ -60,9 +60,19 @@ else:
 
 if "booking_rate_limited" not in book_api:
     print("FAIL: book_appointment_api missing booking_rate_limited")
-    FAIL = True
+    fail = True
 else:
     print("OK: book_appointment_api rate-limits schedule writes")
+if "booking_contact_rate_key" not in book_api:
+    print("FAIL: book_appointment_api missing stable contact booking key")
+    fail = True
+else:
+    print("OK: book_appointment_api uses stable contact booking key")
+if 'identity.get("identity_id")' in book_api:
+    print("FAIL: book_appointment_api still rate-limits on reminted identity_id")
+    fail = True
+else:
+    print("OK: book_appointment_api does not key budgets on reminted identity_id")
 if "429" not in book_ui:
     print("FAIL: book_appointment_ui missing 429 for booking rate limit")
     FAIL = True

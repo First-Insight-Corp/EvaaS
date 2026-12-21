@@ -306,18 +306,42 @@ def create_customer_rate_limited(
     )
 
 
+def booking_contact_rate_key(
+    *,
+    account_id: str = "",
+    phone: str = "",
+    email: str = "",
+) -> str:
+    """
+    Stable per-contact booking key for a tenant.
+
+    Must not use OTP identity_id — that UUID is reminted every OTP cycle and
+    would reset the per-identity budget. Phone/email proved at OTP stay fixed.
+    """
+    account = (account_id or "").strip()
+    phone_n = (phone or "").strip()
+    email_n = (email or "").strip().lower()
+    if not phone_n and not email_n:
+        return ""
+    return f"{account}|{phone_n}|{email_n}"
+
+
 def booking_rate_limited(
     session_id: str,
     *,
+    account_id: str = "",
     practice: str = "",
     identity_id: str = "",
     client_ip: Optional[str] = None,
     request=None,
 ) -> bool:
     """
-    Throttle CB_OnlineScheduling writes by OTP identity, visitor, IP, and practice.
+    Throttle CB_OnlineScheduling writes by OTP contact, visitor, IP, and tenant.
 
-    OTP alone is not enough — a verified guest can still fill open slots.
+    account_id must be the Welcomeform accountId from the OTP-bound identity —
+    never a client path practice label (practice= is a deprecated alias).
+    identity_id should be booking_contact_rate_key(...) so OTP remint cannot
+    reset the per-contact budget.
     """
     if request is not None and not client_ip:
         client_ip = client_ip_from_request(request)
@@ -340,9 +364,9 @@ def booking_rate_limited(
         BOOKING_RATE_WINDOW_SECONDS,
     ):
         return True
-    practice_key = (practice or "").strip() or "unknown"
+    tenant = (account_id or practice or "").strip() or "unknown"
     return _rate_limited(
-        f"book_rate_practice:{practice_key}",
+        f"book_rate_account:{tenant}",
         MAX_BOOKINGS_PER_PRACTICE_PER_HOUR,
         BOOKING_RATE_WINDOW_SECONDS,
     )

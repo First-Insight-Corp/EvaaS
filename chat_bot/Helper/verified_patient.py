@@ -656,16 +656,25 @@ def sms_destination_allowed(phone: str) -> bool:
     return digits[:3] not in _BLOCKED_NANP_NPA
 
 
-def _otp_send_practice_key(practice: str) -> str:
-    return f"otp_send_practice:{(practice or '').strip() or 'unknown'}"
+def _otp_send_account_key(account_id: str) -> str:
+    """Tenant SMS budget — keyed on Welcomeform accountId, never a path label."""
+    return f"otp_send_account:{(account_id or '').strip() or 'unknown'}"
+
+
+# Back-compat alias (argument must still be account_id, not path practice).
+_otp_send_practice_key = _otp_send_account_key
 
 
 def _otp_send_global_sms_key() -> str:
     return "otp_send_sms_global"
 
 
-def _otp_send_email_practice_key(practice: str) -> str:
-    return f"otp_send_email_practice:{(practice or '').strip() or 'unknown'}"
+def _otp_send_email_account_key(account_id: str) -> str:
+    """Tenant email OTP budget — keyed on accountId, never a path label."""
+    return f"otp_send_email_account:{(account_id or '').strip() or 'unknown'}"
+
+
+_otp_send_email_practice_key = _otp_send_email_account_key
 
 
 def _otp_send_global_email_key() -> str:
@@ -987,14 +996,19 @@ def otp_send_blocked(
     *,
     client_ip: Optional[str] = None,
     request=None,
+    account_id: str = "",
     practice: str = "",
 ) -> bool:
     """
     Read-only view of send budgets. Prefer reserve_otp_send before CB_SendOTP
     so concurrent requests cannot all pass a stale check.
+
+    account_id must be the Welcomeform tenant id from bot credentials — not a
+    client path label (practice= is accepted only as a deprecated alias).
     """
     from django.core.cache import cache
 
+    tenant = (account_id or practice or "").strip()
     if request is not None and not client_ip:
         client_ip = _client_ip_from_request(request)
     ip = _normalize_client_ip(client_ip)
@@ -1020,13 +1034,13 @@ def otp_send_blocked(
         if int(cache.get(key) or 0) >= MAX_OTP_SENDS:
             return True
     if challenge.get("is_sms"):
-        if int(cache.get(_otp_send_practice_key(practice)) or 0) >= MAX_OTP_SMS_PER_PRACTICE_PER_HOUR:
+        if int(cache.get(_otp_send_account_key(tenant)) or 0) >= MAX_OTP_SMS_PER_PRACTICE_PER_HOUR:
             return True
         if int(cache.get(_otp_send_global_sms_key()) or 0) >= MAX_OTP_SMS_PER_HOUR_GLOBAL:
             return True
     if challenge.get("is_email"):
         if (
-            int(cache.get(_otp_send_email_practice_key(practice)) or 0)
+            int(cache.get(_otp_send_email_account_key(tenant)) or 0)
             >= MAX_OTP_EMAIL_PER_PRACTICE_PER_HOUR
         ):
             return True
@@ -1041,16 +1055,21 @@ def reserve_otp_send(
     *,
     client_ip: Optional[str] = None,
     request=None,
+    account_id: str = "",
     practice: str = "",
 ) -> bool:
     """
     Atomically consume one OTP-send slot before calling CB_SendOTP.
 
     Caller-scoped budgets (session / IP / recipient+IP) are consumed first.
-    Shared budgets (recipient-wide, practice, global) are bumped only after
+    Shared budgets (recipient-wide, tenant account, global) are bumped only after
     those pass; if a shared cap then rejects, those shared units are refunded
-    so a refused request cannot drain OTP for every practice.
+    so a refused request cannot drain OTP for every tenant.
+
+    account_id must be the Welcomeform accountId resolved from bot_id — never
+    the client-supplied path practice label (practice= is a deprecated alias).
     """
+    tenant = (account_id or practice or "").strip()
     if request is not None and not client_ip:
         client_ip = _client_ip_from_request(request)
     ip = _normalize_client_ip(client_ip)
@@ -1093,24 +1112,24 @@ def reserve_otp_send(
     )
     shared_keys.append(recipient_hourly_key)
 
-    practice_sms = 0
+    tenant_sms = 0
     global_sms = 0
-    practice_email = 0
+    tenant_email = 0
     global_email = 0
     if challenge.get("is_sms"):
-        sms_practice_key = _otp_send_practice_key(practice)
+        sms_account_key = _otp_send_account_key(tenant)
         sms_global_key = _otp_send_global_sms_key()
-        practice_sms = _bump_counter(sms_practice_key, OTP_SMS_BUDGET_WINDOW_SECONDS)
-        shared_keys.append(sms_practice_key)
+        tenant_sms = _bump_counter(sms_account_key, OTP_SMS_BUDGET_WINDOW_SECONDS)
+        shared_keys.append(sms_account_key)
         global_sms = _bump_counter(sms_global_key, OTP_SMS_BUDGET_WINDOW_SECONDS)
         shared_keys.append(sms_global_key)
     if challenge.get("is_email"):
-        email_practice_key = _otp_send_email_practice_key(practice)
+        email_account_key = _otp_send_email_account_key(tenant)
         email_global_key = _otp_send_global_email_key()
-        practice_email = _bump_counter(
-            email_practice_key, OTP_EMAIL_BUDGET_WINDOW_SECONDS
+        tenant_email = _bump_counter(
+            email_account_key, OTP_EMAIL_BUDGET_WINDOW_SECONDS
         )
-        shared_keys.append(email_practice_key)
+        shared_keys.append(email_account_key)
         global_email = _bump_counter(email_global_key, OTP_EMAIL_BUDGET_WINDOW_SECONDS)
         shared_keys.append(email_global_key)
 
@@ -1120,20 +1139,20 @@ def reserve_otp_send(
         or (
             challenge.get("is_sms")
             and (
-                practice_sms > MAX_OTP_SMS_PER_PRACTICE_PER_HOUR
+                tenant_sms > MAX_OTP_SMS_PER_PRACTICE_PER_HOUR
                 or global_sms > MAX_OTP_SMS_PER_HOUR_GLOBAL
             )
         )
         or (
             challenge.get("is_email")
             and (
-                practice_email > MAX_OTP_EMAIL_PER_PRACTICE_PER_HOUR
+                tenant_email > MAX_OTP_EMAIL_PER_PRACTICE_PER_HOUR
                 or global_email > MAX_OTP_EMAIL_PER_HOUR_GLOBAL
             )
         )
     )
     if shared_denied:
-        # Give shared units back — a deny must not starve other practices/users.
+        # Give shared units back — a deny must not starve other tenants/users.
         for key in shared_keys:
             _decr_counter(key)
         return False
@@ -1146,6 +1165,7 @@ def record_otp_send(
     *,
     client_ip: Optional[str] = None,
     request=None,
+    account_id: str = "",
     practice: str = "",
 ) -> None:
     """Legacy helper: prefer reserve_otp_send before the backend call."""
@@ -1154,5 +1174,5 @@ def record_otp_send(
         challenge,
         client_ip=client_ip,
         request=request,
-        practice=practice,
+        account_id=account_id or practice,
     )

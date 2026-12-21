@@ -122,14 +122,24 @@ def book_appointment_api(request, session_id, path: str) -> Dict[str, Any]:
             "forbidden": True,
         }
 
-    from chat_bot.Helper.chat_limits import booking_rate_limited
+    from chat_bot.Helper.chat_limits import (
+        booking_contact_rate_key,
+        booking_rate_limited,
+    )
     from chat_bot.Helper.verified_patient import get_verified_identity
 
     identity = get_verified_identity(session_id) or {}
+    # Tenant + contact budgets must follow OTP-bound account/contacts — not the
+    # client path label, and not identity_id (reminted every OTP cycle).
+    account_id = str(identity.get("account_id") or "").strip()
     if booking_rate_limited(
         session_id,
-        practice=practice,
-        identity_id=str(identity.get("identity_id") or ""),
+        account_id=account_id,
+        identity_id=booking_contact_rate_key(
+            account_id=account_id,
+            phone=str(identity.get("phone") or ""),
+            email=str(identity.get("email") or ""),
+        ),
         request=request,
     ):
         return {
@@ -420,6 +430,12 @@ def send_otp_api(request, session_id) -> JsonResponse:
     practice = path.split('/')[-2]
     token = get_practice_token(session_id, practice, request)
 
+    # Tenant SMS/email budgets must key on Welcomeform accountId from bot_id —
+    # never the client-supplied path practice label (fresh labels = fresh budgets).
+    account_id = str(vendor_info.get("accountId") or vendor_info.get("account_id") or "")
+    if not account_id:
+        return JsonResponse({"error": "Vendor not found."}, status=400)
+
     # Preview challenge recipients for send-rate limits (same shape as remember_otp_challenge).
     send_challenge = {
         "phone": _norm_phone(phone_number) if is_sms else "",
@@ -430,7 +446,7 @@ def send_otp_api(request, session_id) -> JsonResponse:
     # Consume the send budget atomically BEFORE CB_SendOTP so concurrent
     # guests cannot all pass a stale read and exceed MAX_OTP_SENDS.
     if not reserve_otp_send(
-        session_id, send_challenge, request=request, practice=practice
+        session_id, send_challenge, request=request, account_id=account_id
     ):
         return JsonResponse(
             {"error": "Too many OTP requests. Try again later."},
@@ -450,7 +466,6 @@ def send_otp_api(request, session_id) -> JsonResponse:
         "recipientPhone": phone_number if is_sms else "",
     }
     
-    account_id = str(vendor_info.get("accountId") or vendor_info.get("account_id") or "")
     response = requests.post(
         f"{base_url}CB_SendOTP",
         json=payload,

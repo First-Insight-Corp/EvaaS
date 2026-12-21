@@ -159,14 +159,66 @@ anon = views[views.find("class AnonymousTokenView") : views.find("class Anonymou
 assert "anonymous_token_rate_limited" in anon
 assert "429" in anon
 
-assert "booking_rate_limited" in (ROOT / "Helper" / "chat_limits.py").read_text(
+limits_src = (ROOT / "Helper" / "chat_limits.py").read_text(
     encoding="utf-8", errors="replace"
 )
+assert "booking_rate_limited" in limits_src
+assert "booking_contact_rate_key" in limits_src
+assert "book_rate_account:" in limits_src
+assert "book_rate_practice:" not in limits_src
 da = (ROOT / "DataAccess" / "AppointmentDA.py").read_text(encoding="utf-8", errors="replace")
-book = da[da.find("def book_appointment_api") : da.find("def book_appointment_api") + 3500]
+book_start = da.find("def book_appointment_api")
+book_end = da.find("\ndef ", book_start + 1)
+book = da[book_start : book_end if book_end != -1 else book_start + 8000]
 assert "booking_rate_limited" in book
+assert "booking_contact_rate_key" in book
+assert "CB_OnlineScheduling" in book
 assert book.find("booking_rate_limited") < book.find("CB_OnlineScheduling")
+# Tenant/contact booking budgets must not use path practice or reminted identity_id.
+assert "account_id=account_id" in book.replace(" ", "")
+assert 'identity.get("identity_id")' not in book
+rate_call = book[book.find("booking_rate_limited") : book.find("booking_rate_limited") + 450]
+assert "practice=practice" not in rate_call
+
+# Behavioral: same contact+account shares a booking budget across identity remints.
+_cache.clear()
+contact = cl.booking_contact_rate_key(
+    account_id="acct-1", phone="5551112222", email=""
+)
+assert contact == "acct-1|5551112222|"
+for i in range(cl.MAX_BOOKINGS_PER_IDENTITY_PER_HOUR):
+    assert not cl.booking_rate_limited(
+        f"sess-book-{i}",
+        account_id="acct-1",
+        identity_id=contact,
+        client_ip=f"198.51.100.{i + 1}",
+    ), i
+assert cl.booking_rate_limited(
+    "sess-book-extra",
+    account_id="acct-1",
+    identity_id=contact,
+    client_ip="203.0.113.1",
+), "FAIL: OTP remint-stable contact key missing"
+# Path label must not partition the tenant booking budget.
+_cache.clear()
+for i in range(cl.MAX_BOOKINGS_PER_PRACTICE_PER_HOUR):
+    assert not cl.booking_rate_limited(
+        f"sess-acct-{i}",
+        account_id="acct-tenant",
+        identity_id=f"contact-{i}",
+        client_ip=f"198.51.100.{(i % 200) + 1}",
+    ), i
+assert cl.booking_rate_limited(
+    "sess-acct-extra",
+    account_id="acct-tenant",
+    practice="fresh-path-label",
+    identity_id="contact-extra",
+    client_ip="203.0.113.9",
+), "FAIL: path practice label bypassed account booking budget"
 
 if errors:
     raise SystemExit("FAIL: " + "; ".join(errors))
-print("OK: chatbot + anonymous-token IP rate limits are atomic; IPv6 /64 + booking capped")
+print(
+    "OK: chatbot + anonymous-token IP rate limits are atomic; "
+    "IPv6 /64 + account-keyed booking capped"
+)
