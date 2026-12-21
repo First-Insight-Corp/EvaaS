@@ -62,12 +62,18 @@ _SENSITIVE_KEY_NORM = frozenset(
         "patientname",
         "insuredname",
         "subscribername",
+        "membername",
         "provider",
         "providername",
         "location",
         "locationname",
         "reason",
         "reasonname",
+        # Appointment booking UI field names (dev.html / AppointmentDA).
+        "selectedreasonname",
+        "selectedlocationname",
+        "selectedproviderpame",
+        "selectedprovidername",
         "apptdate",
         "appttime",
         "appointmentdate",
@@ -91,6 +97,29 @@ _SENSITIVE_KEY_NORM = frozenset(
         "welcomeforminsurancedataid",
         "scheduleid",
         "ptscheduleid",
+        "idnumber",
+        "idnumbernumber",
+        # Insurance sync / OCR payload spellings (CB_SyncInsurrance, card OCR).
+        "insurancecompanyname",
+        "insurancegroupname",
+        "insurancegroupnumber",
+        "insuredgender",
+        "insureddob",
+        "insuredfirstname",
+        "insuredlastname",
+        "insuredmiddlename",
+        "insuredsuffix",
+        "patientrelationshiptoinsured",
+        "customerinscompanyrelid",
+        "coveragestartdate",
+        "coverageenddate",
+        "groupnumber",
+        "groupname",
+        "insurer",
+        "insurername",
+        "policynumber",
+        "planid",
+        "planname",
         # address
         "address",
         "street",
@@ -147,6 +176,8 @@ _SENSITIVE_KEY_NORM = frozenset(
         "dataurl",
         "filedata",
         "upload",
+        "base64bitinscardfront",
+        "base64bitinscardback",
     }
 )
 
@@ -179,6 +210,7 @@ _SENSITIVE_KEY_FRAGMENTS = (
     "patientname",
     "fullname",
     "subscribername",
+    "membername",
     "patientnumber",
     "patientid",
     "customerid",
@@ -186,6 +218,7 @@ _SENSITIVE_KEY_FRAGMENTS = (
     "memberid",
     "insuredid",
     "subscriberid",
+    "idnumber",
     "wfminsurance",
     "welcomeforminsurance",
     "welcomeforminsurace",
@@ -197,6 +230,29 @@ _SENSITIVE_KEY_FRAGMENTS = (
     "conversationhistory",
     "chathistory",
     "sessionmessage",
+    # App booking / insurance keys (selected_*, insuranceGroup*, insured_*).
+    "selectedreason",
+    "selectedlocation",
+    "selectedprovider",
+    "reasonname",
+    "locationname",
+    "providername",
+    "providerpame",
+    "insurancegroup",
+    "insurancecompany",
+    "insuredgender",
+    "insureddob",
+    "insuredfirst",
+    "insuredlast",
+    "insuredmiddle",
+    "insuredsuffix",
+    "groupnumber",
+    "groupname",
+    "policynumber",
+    "relationshiptoinsured",
+    "inscompanyrel",
+    "coveragestart",
+    "coverageend",
     # Variant free-text keys (htmlContent, textContent, …) — not exact-only.
     "htmlcontent",
     "textcontent",
@@ -209,6 +265,8 @@ _SENSITIVE_KEY_FRAGMENTS = (
     "insurancecard",
     "imagedata",
     "dataurl",
+    "base64bit",
+    "inscard",
 )
 
 # JWT / long bearer-like literals in free text.
@@ -226,8 +284,14 @@ _SEP_DOB = r"(?:[ \t]{0,8}[:=\-][ \t]{0,8}|[ \t]{1,16})"
 _ASSIGN_SECRET_RE = re.compile(
     r'(?i)("?(?:password|token|otp|userOTP|secret|authorization|phone_number|'
     r'email_id|first_name|last_name|dob|PatientDob|MobileNumber|EmailId|'
-    r'patient_number|customer_id|insuredName|Name|Patient|Provider|Location|'
-    r'Reason|ApptDate|ApptTime|appointment)"?' + _SEP_ASSIGN + r")"
+    r'patient_number|customer_id|insuredName|Member_Name|IdNumber_Number|'
+    r'insuranceGroupNumber|insuranceGroupName|insurance_Company_Name|'
+    r'insured_DOB|insured_Gender|insured_Id|selected_reason_name|'
+    r'selected_location_name|selected_provider_pame|selected_provider_name|'
+    r'Name|Patient|Provider|Location|Reason|ApptDate|ApptTime|appointment|'
+    r'Member(?:[ \t_]{0,3}(?:Name|ID|Id|Number))?|Group(?:[ \t_]{0,3}Number)?)"?'
+    + _SEP_ASSIGN
+    + r")"
     r'("([^"\\]|\\.)*"|\'([^\'\\]|\\.)*\'|[^\s,;\n]+)'
 )
 # Same ReDoS pattern as JWT: bound segments; lookarounds instead of \b.
@@ -254,15 +318,25 @@ _DOB_PROSE_RE = re.compile(
 )
 _NAME_PROSE_RE = re.compile(
     r"(?i)\b(?:patient[ \t]{1,3}name|full[ \t]{1,3}name|insured[ \t]{1,3}name|"
-    r"first[ \t]{1,3}name|last[ \t]{1,3}name|name)\b"
+    r"member[ \t]{1,3}name|first[ \t]{1,3}name|last[ \t]{1,3}name|name)\b"
     + _SEP_ASSIGN
     + r"[A-Za-z][A-Za-z'\-]*(?:[ \t]+[A-Za-z][A-Za-z'\-]*){0,3}"
 )
 _APPT_PROSE_RE = re.compile(
     r"(?i)\b(?:appointment(?:[ \t]{1,3}status)?|provider|location|reason|"
+    r"selected[ \t]{1,3}(?:reason|provider|location)|"
     r"appt(?:ointment)?[ \t]{1,3}(?:date|time)|date|time)\b"
     + _SEP_ASSIGN
     + r"[^\n,;]{1,200}"
+)
+# Labeled alphanumeric member / group / policy IDs in free text.
+_MEMBER_ID_PROSE_RE = re.compile(
+    r"(?i)\b(?:member[ \t]{1,3}(?:id|number)|insured[ \t]{1,3}id|"
+    r"subscriber[ \t]{1,3}(?:id|number)|group[ \t]{1,3}(?:id|number|name)|"
+    r"policy[ \t]{1,3}(?:id|number)|insurance[ \t]{1,3}(?:id|number|company)|"
+    r"id[ \t]{1,3}number)\b"
+    + _SEP_ASSIGN
+    + r"[A-Za-z0-9][A-Za-z0-9\-_/]{1,64}"
 )
 _ISO_DATE_RE = re.compile(r"\b(?:19|20)\d{2}-\d{2}-\d{2}\b")
 _US_DATE_RE = re.compile(r"\b\d{1,2}/\d{1,2}/\d{2,4}\b")
@@ -337,6 +411,7 @@ def _redact_raw_string(text: str, *, truncate: bool = True) -> str:
     text = _DOB_PROSE_RE.sub(_REDACTED, text)
     text = _NAME_PROSE_RE.sub(_REDACTED, text)
     text = _APPT_PROSE_RE.sub(_REDACTED, text)
+    text = _MEMBER_ID_PROSE_RE.sub(_REDACTED, text)
     text = _DATA_URI_IMAGE_RE.sub(f"data:image;base64,{_REDACTED}", text)
     text = _LONG_BASE64_RE.sub(_REDACTED, text)
     text = _EMAIL_RE.sub(_REDACTED, text)

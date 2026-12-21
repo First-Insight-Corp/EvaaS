@@ -240,12 +240,100 @@ assert "Dr Eye" not in prose
 assert "West Wing" not in prose
 assert "555-222-3333" not in prose
 
+# App-specific insurance / booking keys previously missed by the denylist.
+app_phi_keys = (
+    "Member_Name",
+    "IdNumber_Number",
+    "selected_reason_name",
+    "selected_location_name",
+    "selected_provider_pame",
+    "insuranceGroupNumber",
+    "insuranceGroupName",
+    "insurance_Company_Name",
+    "insured_Gender",
+    "insured_DOB",
+    "insured_Id",
+    "insured_FIRST_Name",
+    "base64bitInsCardFront",
+)
+for k in app_phi_keys:
+    assert _is_sensitive_key(k), f"FAIL: {k!r} not treated as sensitive"
+
+app_payload = redact_audit_body(
+    json.dumps(
+        {
+            "Member_Name": "Pat Patient",
+            "IdNumber_Number": "MEM99XYZ",
+            "selected_reason_name": "Annual eye exam",
+            "selected_location_name": "Main Clinic",
+            "selected_provider_pame": "Dr Eye",
+            "insuranceGroupNumber": "GRP-7788",
+            "insuranceGroupName": "Acme Vision",
+            "insurance_Company_Name": "Acme Health",
+            "insured_Gender": "F",
+            "insured_DOB": "02/03/1988",
+            "insured_Id": "INS-42",
+            "base64bitInsCardFront": "AAAA" + ("B" * 40),
+            "path": "/ok/practice/bot",
+            "status": 200,
+        }
+    )
+)
+assert app_payload is not None
+app_parsed = json.loads(app_payload)
+for k in (
+    "Member_Name",
+    "IdNumber_Number",
+    "selected_reason_name",
+    "selected_location_name",
+    "selected_provider_pame",
+    "insuranceGroupNumber",
+    "insuranceGroupName",
+    "insurance_Company_Name",
+    "insured_Gender",
+    "insured_DOB",
+    "insured_Id",
+    "base64bitInsCardFront",
+):
+    assert app_parsed.get(k) == "[REDACTED]", f"FAIL: {k} still cleartext"
+assert app_parsed.get("path") == "/ok/practice/bot"
+for leaked in (
+    "Pat Patient",
+    "MEM99XYZ",
+    "Annual eye exam",
+    "Main Clinic",
+    "Dr Eye",
+    "GRP-7788",
+    "Acme Vision",
+    "Acme Health",
+    "02/03/1988",
+    "INS-42",
+    "AAAA",
+):
+    assert leaked not in app_payload, f"FAIL: app PHI still in audit: {leaked!r}"
+
+# Free-text labeled member / group IDs (value patterns, not only keys).
+id_prose = redact_audit_body(
+    "Member ID: ABC12XYZ Group Number: G-99 Insurance Company: Acme Health "
+    "Member Name: Pat Patient"
+)
+assert id_prose is not None
+assert "ABC12XYZ" not in id_prose
+assert "G-99" not in id_prose
+assert "Acme Health" not in id_prose
+assert "Pat Patient" not in id_prose
+
 src = (ROOT / "Helper" / "audit_redact.py").read_text(encoding="utf-8", errors="replace")
 assert "_SENSITIVE_KEY_FRAGMENTS" in src
 assert "_DATA_URI_IMAGE_RE" in src or "data:image" in src
 assert "_is_sensitive_key" in src
 assert "_redact_json_encoded_string" in src or "json.loads(text)" in src
 assert "_DOB_PROSE_RE" in src or "date of birth" in src.lower()
+assert "_MEMBER_ID_PROSE_RE" in src
+assert "membername" in src
+assert "idnumber" in src
+assert "insurancegroupnumber" in src
+assert "selectedreasonname" in src
 assert '"response"' in src
 # ReDoS: adjacent optional whitespace around optional separator must stay gone.
 assert r"\s*[:=\-]?\s*" not in src
