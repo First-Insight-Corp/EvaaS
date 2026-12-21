@@ -84,4 +84,33 @@ assert "${chatBotAvatarPath}" not in send_live.split("success:")[0], (
     "FAIL: send_message loader still uses raw chatBotAvatarPath"
 )
 
+# Confirm / cancel / book cards must escape PM name/location/provider/reason.
+for needle, label in (
+    ("${this.firstName}", "confirm/cancel/book firstName"),
+    ("${this.lastName}", "confirm/cancel/book lastName"),
+    ("${this.selectedAppointmentLocationCnl}", "confirm/cancel location"),
+    ("${this.selectedAppointmentProviderCnl}", "confirm/cancel provider"),
+    ("${this.selectedAppointmentReasonCnl}", "confirm/cancel reason"),
+    ("${this.selectedLocationName}", "book location"),
+    ("${this.selectedProviderName}", "book provider"),
+    ("${this.selectedReasonName}", "book reason"),
+):
+    # Only fail on live (non-comment) interpolations.
+    live_hits = [
+        ln
+        for ln in dev.splitlines()
+        if needle in ln and not ln.lstrip().startswith("//")
+    ]
+    assert not live_hits, f"FAIL: raw {label} still in HTML: {live_hits[0].strip()}"
+
+assert "escapeHtml(this.firstName)" in dev
+assert "escapeHtml(this.selectedAppointmentLocationCnl)" in dev
+assert "escapeHtml(this.selectedLocationName)" in dev
+assert "escapeHtml(allSlots[0]?.slotDuration" in dev or "escapeHtml(allSlots[0]?.slotDuration || 'N/A')" in dev
+assert "first_name = escapeHtml(first_name)" in dev
+assert "orderNumber = escapeHtml(orderNumber)" in dev
+assert "escapeHtml(name)" in dev[dev.find("locationDropdown") : dev.find("locationDropdown") + 2500] or (
+    "const safeName = escapeHtml(name)" in dev
+)
+
 print("OK: dev.html escapes practice/backend strings before HTML insert")

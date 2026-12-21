@@ -9757,11 +9757,14 @@ Yes, but there is not guarantee if you get appointment or not.
           const city = $(this).data('city');
 
           $(`#locationDropdown-${uniqueSuffix} button`).text($(this).text());
+          const safeName = escapeHtml(name);
+          const safeAddress = escapeHtml(address);
+          const safeCity = escapeHtml(city);
           displayDiv.innerHTML = `
             <div>
-              <div>• ${name}</div>
-              ${address ? `<div style="padding-left: 1rem;">- ${address}${city ? ',' : ''}</div>` : ''}
-              ${city ? `<div style="padding-left: 1rem;">${city}</div>` : ''}
+              <div>• ${safeName}</div>
+              ${safeAddress ? `<div style="padding-left: 1rem;">- ${safeAddress}${safeCity ? ',' : ''}</div>` : ''}
+              ${safeCity ? `<div style="padding-left: 1rem;">${safeCity}</div>` : ''}
             </div>
           `;
           $('#locationNameForSaveChat').val(name);
@@ -9776,7 +9779,7 @@ Yes, but there is not guarantee if you get appointment or not.
               validationMsgDiv.textContent = "";
               saveChats_User(selectedName);
               append_user_message(selectedName);
-              const msg = `Thanks! Moving ahead with ${selectedName}. Kindly fill out the form below so we can connect with you`;
+              const msg = `Thanks! Moving ahead with ${escapeHtml(selectedName)}. Kindly fill out the form below so we can connect with you`;
               $('.handOff-disable').prop('disabled', true);
               append_bot_message(msg);
               saveChats_Bot(msg);
@@ -12396,6 +12399,15 @@ Yes, but there is not guarantee if you get appointment or not.
         </div>
       </div>
 `;
+                    // Practice/PM strings — escape before append_bot_message (no auto-encode).
+                    var safeBookAction = escapeHtml(bookOrReschedule);
+                    var safeBookFirst = escapeHtml(this.firstName);
+                    var safeBookLast = escapeHtml(this.lastName);
+                    var safeBookLoc = escapeHtml(this.selectedLocationName);
+                    var safeBookProv = escapeHtml(this.selectedProviderName);
+                    var safeBookReason = escapeHtml(this.selectedReasonName);
+                    var safeBookDate = escapeHtml(formattedDate);
+                    var safeBookTime = escapeHtml(this.selectedTimeSlotText);
                     var message1 = `  <div class="d-flex justify-content-start mb-1">
                                   <div class="d-flex flex-row row align-items-start m-0">
                                       <div class="col py-0 p-0 pt-4">
@@ -12409,14 +12421,14 @@ Yes, but there is not guarantee if you get appointment or not.
                                                   <div class="material-symbols-outlined copyBtn col-6 d-flex justify-content-end py-0" id="toastbtn" onclick="copyEmbedScript()">
                                                     copy_all
                                                   </div>
-                                                </div> <br> Your appointment has been ${bookOrReschedule}</div>
+                                                </div> <br> Your appointment has been ${safeBookAction}</div>
                                               <div class="mt-2 detailsCopy" id="exampleInputName1">
-                                                  <p style="margin: 0;">Name:<strong> ${this.firstName} ${this.lastName}</strong></p>
-                                                  <p style="margin: 0;">Location:<strong> ${this.selectedLocationName}</strong></p>
-                                                  <p style="margin: 0;">Provider:<strong> ${this.selectedProviderName}</strong></p>
-                                                  <p style="margin: 0;">Reason:<strong> ${this.selectedReasonName}</strong></p>
-                                                  <p style="margin: 0;">Date:<strong> ${formattedDate}</strong></p>
-                                                  <p style="margin: 0;">Time:<strong> ${this.selectedTimeSlotText}</strong></p>
+                                                  <p style="margin: 0;">Name:<strong> ${safeBookFirst} ${safeBookLast}</strong></p>
+                                                  <p style="margin: 0;">Location:<strong> ${safeBookLoc}</strong></p>
+                                                  <p style="margin: 0;">Provider:<strong> ${safeBookProv}</strong></p>
+                                                  <p style="margin: 0;">Reason:<strong> ${safeBookReason}</strong></p>
+                                                  <p style="margin: 0;">Date:<strong> ${safeBookDate}</strong></p>
+                                                  <p style="margin: 0;">Time:<strong> ${safeBookTime}</strong></p>
                                               </div>
 
                                           </div>
@@ -12429,7 +12441,7 @@ Yes, but there is not guarantee if you get appointment or not.
                   }
                   else {
                     //If appt not booked successfully then show the message comes as it is to UI
-                    var message = response.data.response;
+                    var message = escapeHtml(response.data.response);
                     append_bot_message(message);
                   }
 
@@ -13236,7 +13248,7 @@ Yes, but there is not guarantee if you get appointment or not.
           }
         },
         async closedopticalNoDataPresent(msg) {
-          append_bot_message(msg);
+          append_bot_message(escapeHtml(msg));
           saveChats_Bot(msg);
           //commented this seems it was showing warning popup
           //this.close();
@@ -13246,16 +13258,29 @@ Yes, but there is not guarantee if you get appointment or not.
         async showoOpticalDataonUI(first_name, last_name, orderNumber, orderStatus, createDate, orderDate, eta, type, labNameConsolidated, statusMessage
           , contactOD, contactOS, frameBrandManufacturer, frameModelNumber, frameColor, spectacleLensPurpose, orderReceivedDate
         ) {
+          // Escape PM/optical backend strings before any HTML card interpolation.
+          first_name = escapeHtml(first_name);
+          last_name = escapeHtml(last_name);
+          orderNumber = escapeHtml(orderNumber);
+          orderStatus = escapeHtml(orderStatus);
+          type = escapeHtml(type);
+          contactOD = escapeHtml(contactOD);
+          contactOS = escapeHtml(contactOS);
+          frameBrandManufacturer = escapeHtml(frameBrandManufacturer);
+          frameModelNumber = escapeHtml(frameModelNumber);
+          frameColor = escapeHtml(frameColor);
+          spectacleLensPurpose = escapeHtml(spectacleLensPurpose);
+          statusMessage = escapeHtml(statusMessage);
 
-          var DateOfArrival = this.formatDateToString(eta);
-          var botBackColor = chatBotMessageBackColor.value;
+          var DateOfArrival = escapeHtml(this.formatDateToString(eta));
+          var botBackColor = safeCssColor(chatBotMessageBackColor.value, "#fcfcfc");
           var formattedOrderDate = null;
           var formattedOrderReceivedDate = null;
           if (orderDate) {
-            formattedOrderDate = this.formatDateToString(orderDate);
+            formattedOrderDate = escapeHtml(this.formatDateToString(orderDate));
           }
           if (orderReceivedDate) {
-            formattedOrderReceivedDate = this.formatDateToString(orderReceivedDate);
+            formattedOrderReceivedDate = escapeHtml(this.formatDateToString(orderReceivedDate));
           }
           console.log(DateOfArrival);
           // Conditional rendering for statusMessage
@@ -13743,11 +13768,11 @@ Yes, but there is not guarantee if you get appointment or not.
                 let allSlots = [...morningSlots, ...afternoonSlots, ...eveningSlots];
 
                 // Format the selected date
-                const formattedDate = new Date(this.selectedDate).toLocaleDateString('en-US', {
+                const formattedDate = escapeHtml(new Date(this.selectedDate).toLocaleDateString('en-US', {
                   year: 'numeric',
                   month: 'long',
                   day: 'numeric'
-                });
+                }));
 
                 // Validate the response data
                 if (!Array.isArray(allSlots) || allSlots.length === 0 || (allSlots[0] && !allSlots[0].slotDuration)) {
@@ -13769,8 +13794,8 @@ Yes, but there is not guarantee if you get appointment or not.
                   return;
                 }
 
-                // Extract and display the slot duration
-                const slot_duration = allSlots[0]?.slotDuration || 'N/A';
+                // Extract and display the slot duration (escape PM-sourced duration text).
+                const slot_duration = escapeHtml(allSlots[0]?.slotDuration || 'N/A');
                 document.getElementById("slotDuration_header").innerHTML = `
                     ${formattedDate} | <span class="material-symbols-outlined mr-1 ml-1">schedule</span>
                     ${slot_duration}`;
@@ -14153,7 +14178,7 @@ Yes, but there is not guarantee if you get appointment or not.
               }
               else {
                 saveChats_Bot(handoffmsg.message);
-                append_bot_message(handoffmsg.message);
+                append_bot_message(escapeHtml(handoffmsg.message));
               }
 
               this.close_model();
@@ -15202,9 +15227,14 @@ Yes, but there is not guarantee if you get appointment or not.
             // append_bot_message(message);
             {
 
-              const Date1 = this.formatApptDate(this.selectedAppointmentDateTimeCnl);
-              const apptTime = this.formatApptTime(this.selectedAppointmentDateTimeCnl);
+              const Date1 = escapeHtml(this.formatApptDate(this.selectedAppointmentDateTimeCnl));
+              const apptTime = escapeHtml(this.formatApptTime(this.selectedAppointmentDateTimeCnl));
               var botBackColor = chatBotMessageBackColor.value;
+              var safeConfFirst = escapeHtml(this.firstName);
+              var safeConfLast = escapeHtml(this.lastName);
+              var safeConfLoc = escapeHtml(this.selectedAppointmentLocationCnl);
+              var safeConfProv = escapeHtml(this.selectedAppointmentProviderCnl);
+              var safeConfReason = escapeHtml(this.selectedAppointmentReasonCnl);
               var message1 = `   <div class="d-flex justify-content-start mb-1">
                                         <div class="d-flex flex-row row align-items-start m-0">
                                           <div class="col py-0 p-0 pt-4">
@@ -15222,10 +15252,10 @@ Yes, but there is not guarantee if you get appointment or not.
                                                   <br> Your appointment has been Confirmed.
                                                 </div>
                                                 <div class="mt-2 detailsCopy" id="copyContentIdCancel">
-                                                  <p style="margin: 0;">Name:<strong>${this.firstName} ${this.lastName}</strong></p>
-                                                  <p style="margin: 0;">Location:<strong> ${this.selectedAppointmentLocationCnl}</strong></p>
-                                                  <p style="margin: 0;">Provider:<strong> ${this.selectedAppointmentProviderCnl}</strong></p>
-                                                  <p style="margin: 0;">Reason:<strong> ${this.selectedAppointmentReasonCnl}</strong></p>
+                                                  <p style="margin: 0;">Name:<strong>${safeConfFirst} ${safeConfLast}</strong></p>
+                                                  <p style="margin: 0;">Location:<strong> ${safeConfLoc}</strong></p>
+                                                  <p style="margin: 0;">Provider:<strong> ${safeConfProv}</strong></p>
+                                                  <p style="margin: 0;">Reason:<strong> ${safeConfReason}</strong></p>
                                                   <p style="margin: 0;">Date:<strong> ${Date1}</strong></p>
                                                   <p style="margin: 0;">Time:<strong> ${apptTime}</strong></p>
                                                 </div>
@@ -15314,9 +15344,14 @@ Yes, but there is not guarantee if you get appointment or not.
 
             if (feedback_initiated == 1) {
 
-              const Date1 = this.formatApptDate(this.selectedAppointmentDateTimeCnl);
-              const apptTime = this.formatApptTime(this.selectedAppointmentDateTimeCnl);
+              const Date1 = escapeHtml(this.formatApptDate(this.selectedAppointmentDateTimeCnl));
+              const apptTime = escapeHtml(this.formatApptTime(this.selectedAppointmentDateTimeCnl));
               var botBackColor = chatBotMessageBackColor.value;
+              var safeCnlFirst = escapeHtml(this.firstName);
+              var safeCnlLast = escapeHtml(this.lastName);
+              var safeCnlLoc = escapeHtml(this.selectedAppointmentLocationCnl);
+              var safeCnlProv = escapeHtml(this.selectedAppointmentProviderCnl);
+              var safeCnlReason = escapeHtml(this.selectedAppointmentReasonCnl);
               var message1 = `   <div class="d-flex justify-content-start mb-1">
                                         <div class="d-flex flex-row row align-items-start m-0">
                                           <div class="col py-0 p-0 pt-4">
@@ -15335,10 +15370,10 @@ Yes, but there is not guarantee if you get appointment or not.
                                               </div>
                                             </div>
                                             <div class="mt-2 detailsCopy" id="copyContentIdCancel">
-                                                  <p style="margin: 0;">Name:<strong> ${this.firstName} ${this.lastName}</strong></p>
-                                                  <p style="margin: 0;">Location:<strong> ${this.selectedAppointmentLocationCnl}</strong></p>
-                                                  <p style="margin: 0;">Provider:<strong> ${this.selectedAppointmentProviderCnl}</strong></p>
-                                                  <p style="margin: 0;">Reason:<strong> ${this.selectedAppointmentReasonCnl}</strong></p>
+                                                  <p style="margin: 0;">Name:<strong> ${safeCnlFirst} ${safeCnlLast}</strong></p>
+                                                  <p style="margin: 0;">Location:<strong> ${safeCnlLoc}</strong></p>
+                                                  <p style="margin: 0;">Provider:<strong> ${safeCnlProv}</strong></p>
+                                                  <p style="margin: 0;">Reason:<strong> ${safeCnlReason}</strong></p>
                                                   <p style="margin: 0;">Date:<strong> ${Date1}</strong></p>
                                                   <p style="margin: 0;">Time:<strong> ${apptTime}</strong></p>
                                             </div>
