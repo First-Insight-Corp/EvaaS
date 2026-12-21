@@ -6566,19 +6566,12 @@ async function get_customer_id(jsonobj, practiceBusinessId) {
         return;
       }
 
-      // Escape names — postMessage / lookup values must not become HTML.
+      // Escape practice template + names — never insert raw markup into the widget.
       var esc = window.chatbotEscapeHtml || function (s) { return String(s == null ? "" : s); };
-      if (practicePersonType.toLowerCase() === 'provider') {
-        welcomeMessage = welcomeMessage.replace(
-          "<FIRST_NAME>",
-          "Dr " + esc(jsonobj.lastName || "")
-        );
-      } else {
-        welcomeMessage = welcomeMessage.replace(
-          "<FIRST_NAME>",
-          esc(jsonobj.firstName || "")
-        );
-      }
+      var nameEsc = practicePersonType.toLowerCase() === 'provider'
+        ? ("Dr " + esc(jsonobj.lastName || ""))
+        : esc(jsonobj.firstName || "");
+      welcomeMessage = esc(welcomeMessage).replace(/&lt;FIRST_NAME&gt;/g, nameEsc);
 
       // ❗ IMPORTANT: ONLY ONE UI UPDATE
       append_bot_message(welcomeMessage);
@@ -7100,6 +7093,16 @@ Yes, but there is not guarantee if you get appointment or not.
 
       return hours + ':' + minutes + ' ' + ampm;
     }
+    function escapeHtml(str) {
+      return (window.chatbotEscapeHtml || function (s) {
+        return String(s == null ? "" : s)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;")
+          .replace(/'/g, "&#39;");
+      })(str);
+    }
     function append_apcoming_appointments(UpcomingAppointmentList, fullname) {
       var botBackColor = chatBotMessageBackColor.value;
       console.log(UpcomingAppointmentList);
@@ -7123,19 +7126,21 @@ Yes, but there is not guarantee if you get appointment or not.
                  `;
 
       const appointmentlist = appointmentArray[0];
+      const safeFullname = escapeHtml(fullname);
 
       appointmentlist.forEach((appointment) => {
-        const reasonName = appointment.reasonName;
-        const locationName = appointment.locationName;
-        const resourceName = appointment.resourceName;
+        // Backend / practice fields — never insert raw into HTML (shared-widget XSS).
+        const reasonName = escapeHtml(appointment.reasonName);
+        const locationName = escapeHtml(appointment.locationName);
+        const resourceName = escapeHtml(appointment.resourceName);
         const appointmentDate = appointment.start; // Assuming you want the start date
-        const appointmentStatus = appointment.appointmentStatus;
-        var formattedDate = formatStartDate(appointmentDate);
-        var formattedTime = formatStartTime(appointmentDate);
+        const appointmentStatus = escapeHtml(appointment.appointmentStatus);
+        var formattedDate = escapeHtml(formatStartDate(appointmentDate));
+        var formattedTime = escapeHtml(formatStartTime(appointmentDate));
 
         appointmentHTML += `
                     <div class="mt-2 detailsCopy" id="exampleInputName1">
-                            <p style="margin: 0;">Name: <strong>${fullname}</strong></p>
+                            <p style="margin: 0;">Name: <strong>${safeFullname}</strong></p>
                             <p style="margin: 0;">Reason: <strong>${reasonName}</strong></p>
                             <p style="margin: 0;">Location: <strong>${locationName}</strong></p>
                             <p style="margin: 0;">Provider: <strong>${resourceName}</strong></p>
@@ -7195,6 +7200,7 @@ Yes, but there is not guarantee if you get appointment or not.
       </div>
 </div> `;
 
+      // Fields above are escapeHtml'd before interpolation.
       append_bot_message(appointmentHTML);
     }
 
@@ -7235,37 +7241,27 @@ Yes, but there is not guarantee if you get appointment or not.
     }
     // Function called when user stops typing and first message
     function append_bot_message(message) {
-
-      // // Get the current time
-      // var currentTime = new Date();
-      // var hours = currentTime.getHours();
-      // var minutes = currentTime.getMinutes();
-
-      // // Format hours to 12-hour format
-      // var ampm = hours >= 12 ? 'PM' : 'AM';
-      // hours = hours % 12;
-      // hours = hours ? hours : 12; // the hour '0' should be '12'
-      // minutes = minutes < 10 ? '0' + minutes : minutes; // ensure two digits for minutes
-
-      // var formattedTime = hours + ':' + minutes + ' ' + ampm; // e.g., "2:30 PM"
+      // Callers must escapeHtml() any practice/backend text before building HTML,
+      // or pass a fragment whose interpolations were already escaped.
       var formattedTime = getCurrentFormattedTime();
-      //
-      // Append first bot's response to the chat window
-
       var botBackColor = chatBotMessageBackColor.value;
+      var safeAvatar = escapeHtml(chatBotAvatarPath || "");
+      var safeTime = escapeHtml(formattedTime);
+      var safeColor = escapeHtml(botBackColor || "#fcfcfc");
+      var bodyHtml = String(message == null ? "" : message);
 
       $('#kt_chat_messenger_body .scroll-y').append(`
         <div class="d-flex justify-content-start mb-1 mt-3">
           <div class="d-flex flex-row row align-items-start m-0">
             <div class="col-1 d-flex align-items-center p-0" style="max-width: 51px;height: 74px;">
-              <img src="${chatBotAvatarPath}" class="img-fluid">
+              <img src="${safeAvatar}" class="img-fluid">
             </div>
             <div class="col pt-1">
-              <div class="text-muted fs-12 mb-1">${formattedTime}</div>
+              <div class="text-muted fs-12 mb-1">${safeTime}</div>
               <div class="p-3 pt-1 pb-1 rounded bg-light-info text-dark fs-16 text-start msg-sent"
                    data-kt-element="message-text"
-                   style="background-color: ${botBackColor}  !important;width: fit-content;border: 1px solid #e6e6e6;">
-                <div class="bot-message">${message}</div>
+                   style="background-color: ${safeColor}  !important;width: fit-content;border: 1px solid #e6e6e6;">
+                <div class="bot-message">${bodyHtml}</div>
               </div>
             </div>
           </div>
@@ -7279,15 +7275,18 @@ Yes, but there is not guarantee if you get appointment or not.
       var formattedTime = getCurrentFormattedTime();
       //  var sendChatColor = sendMessageColor.value;
       var chatColor = userMessageBackColor.value;
+      var safeMessage = escapeHtml(message);
+      var safeTime = escapeHtml(formattedTime);
+      var safeColor = escapeHtml(chatColor || "#1a73e8");
       $('#kt_chat_messenger_body .scroll-y').append(`
         <div class="d-flex justify-content-end mb-1 row">
           <div class="d-flex flex-column align-items-end col-11">
             <div class="d-flex align-items-center mb-2"></div>
-            <div class="text-muted fs-12 mb-1">${formattedTime}</div>
+            <div class="text-muted fs-12 mb-1">${safeTime}</div>
             <div class="p-3 pt-2 pb-2 rounded text-dark fs-16 fw-semibold text-end chat-message"
               data-kt-element="message-text"
-              style="color: #FFFFFF !important; background-color: ${chatColor};width: 9rem;">
-              ${message}
+              style="color: #FFFFFF !important; background-color: ${safeColor};width: 9rem;">
+              ${safeMessage}
             </div>
           </div>
         </div>
@@ -7404,7 +7403,7 @@ Yes, but there is not guarantee if you get appointment or not.
     function appendSessionMessages(sessionMessagesList, welcome_message) {
       // Check if sessionMessagesList is null, empty, or invalid JSON
       if (!sessionMessagesList || sessionMessagesList.trim() === "") {
-        append_bot_message(welcome_message.toString());
+        append_bot_message(escapeHtml(welcome_message.toString()));
         return;
       }
       try {
@@ -7690,8 +7689,7 @@ Yes, but there is not guarantee if you get appointment or not.
         console.log("Is Evaa:",is_evaaM);
         if (is_evaaM === 'True'){
           if (show_welcome_message === 'true') {
-            const fullMessage = `
-         ${welcome_message.toString()}        `;
+            const fullMessage = escapeHtml(welcome_message.toString());
             append_bot_message(fullMessage);
             saveChats_Bot(fullMessage);
           }
@@ -7766,7 +7764,13 @@ Yes, but there is not guarantee if you get appointment or not.
             if (contactLink == null || contactLink.trim() === '') {
               contactLinkMsg = "No worries! Let me know how I can assist you further, If you're facing urgent medical issues, please dial 911 or visit the nearest emergency care.";
             } else {
-              contactLinkMsg = `You can find our location and contact details here: <a href="${contactLink}" target="_blank" class="contact-link">${contactLink}</a> . We're happy to help!`;
+              var safeContact = escapeHtml(contactLink);
+              var safeHref = encodeURI(String(contactLink || "").trim());
+              if (!/^https?:\/\//i.test(safeHref)) {
+                contactLinkMsg = "No worries! Let me know how I can assist you further, If you're facing urgent medical issues, please dial 911 or visit the nearest emergency care.";
+              } else {
+                contactLinkMsg = `You can find our location and contact details here: <a href="${escapeHtml(safeHref)}" target="_blank" rel="noopener noreferrer" class="contact-link">${safeContact}</a> . We're happy to help!`;
+              }
             }
             showHideBotTyping(false);
             append_bot_message(contactLinkMsg);
@@ -8447,7 +8451,7 @@ Yes, but there is not guarantee if you get appointment or not.
 
         const displayDiv = document.getElementById("selectedLocationDisplay");
         if (locationName) {
-          displayDiv.innerHTML = `You selected:<br><b>${locationName}</b><br>${address}`;
+          displayDiv.innerHTML = `You selected:<br><b>${escapeHtml(locationName)}</b><br>${escapeHtml(address)}`;
         } else {
           displayDiv.innerHTML = '';
         }
@@ -14453,14 +14457,14 @@ Yes, but there is not guarantee if you get appointment or not.
               detailsDiv.classList.add('details');
 
               const reasonAndResource = document.createElement('h6');
-              reasonAndResource.innerHTML = `${appointment.reasonName} | ${appointment.resourceName}`;
+              reasonAndResource.textContent = `${appointment.reasonName || ''} | ${appointment.resourceName || ''}`;
 
               var appDate = this.formatApptDate(appointment.start);
               var appTime = this.formatApptTime(appointment.start);
               const startTime = document.createElement('p');
-              startTime.innerHTML = `${appDate} @ ${appTime}`;
+              startTime.textContent = `${appDate} @ ${appTime}`;
               const appointmentStatus = document.createElement('p');
-              appointmentStatus.innerHTML = `${appointment.appointmentStatus}`;
+              appointmentStatus.textContent = `${appointment.appointmentStatus || ''}`;
               appointmentStatus.classList.add('bottom-right-field');
               // Append the reason and start time to the details div
               detailsDiv.appendChild(reasonAndResource);
@@ -15039,15 +15043,15 @@ Yes, but there is not guarantee if you get appointment or not.
               detailsDiv.classList.add('details');
 
               const reasonAndResource = document.createElement('h6');
-              reasonAndResource.innerHTML = `${appointment.reasonName} | ${appointment.resourceName}`;
+              reasonAndResource.textContent = `${appointment.reasonName || ''} | ${appointment.resourceName || ''}`;
 
               var appDate = this.formatApptDate(appointment.start);
               var appTime = this.formatApptTime(appointment.start);
               const startTime = document.createElement('p');
-              startTime.innerHTML = `${appDate} @ ${appTime}`;
+              startTime.textContent = `${appDate} @ ${appTime}`;
 
               const appointmentStatus = document.createElement('p');
-              appointmentStatus.innerHTML = `${appointment.appointmentStatus}`;
+              appointmentStatus.textContent = `${appointment.appointmentStatus || ''}`;
               appointmentStatus.classList.add('bottom-right-field');
 
 
