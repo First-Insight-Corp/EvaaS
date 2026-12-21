@@ -55,7 +55,11 @@ _SAMPLE_RATE = {
 }
 
 
-def _mp3_frame_len(header: int) -> Optional[int]:
+def _mp3_frame_params(header: int) -> Optional[Tuple[int, int, int, int]]:
+    """
+    Return (version_id, sample_idx, sample_rate, frame_len) for a Layer III frame,
+    or None if the header is not a usable MPEG audio frame.
+    """
     version_id = (header >> 19) & 0x3
     layer = (header >> 17) & 0x3
     bitrate_idx = (header >> 12) & 0xF
@@ -73,8 +77,15 @@ def _mp3_frame_len(header: int) -> Optional[int]:
         return None
     # Layer III frame length
     if version_id == 3:  # MPEG1
-        return (144 * bitrate) // sample_rate + padding
-    return (72 * bitrate) // sample_rate + padding
+        flen = (144 * bitrate) // sample_rate + padding
+    else:
+        flen = (72 * bitrate) // sample_rate + padding
+    return version_id, sample_idx, sample_rate, flen
+
+
+def _mp3_frame_len(header: int) -> Optional[int]:
+    params = _mp3_frame_params(header)
+    return None if params is None else params[3]
 
 
 def _find_first_mp3_frame(data: bytes) -> Optional[int]:
@@ -94,15 +105,20 @@ def _clamp_mp3(data: bytes) -> Optional[Tuple[bytes, float]]:
     """
     Keep only enough MPEG frames for MAX_AUDIO_DURATION_SECONDS.
 
+    Only copies frames that match the first frame's MPEG version and sample-rate
+    index. Mixing rates would make the frame budget / reported duration disagree
+    with what a decoder plays (e.g. high-rate header + low-rate body ≈ 3×).
+
     Returns (trimmed_mp3_bytes, duration) or None if not MP3.
     """
     start = _find_first_mp3_frame(data)
     if start is None:
         return None
     header0 = struct.unpack(">I", data[start : start + 4])[0]
-    version_id = (header0 >> 19) & 0x3
-    sample_idx = (header0 >> 10) & 0x3
-    sample_rate = _SAMPLE_RATE.get(version_id, [0])[sample_idx]
+    params0 = _mp3_frame_params(header0)
+    if params0 is None:
+        return None
+    version_id, sample_idx, sample_rate, _flen0 = params0
     samples_per_frame = 1152 if version_id == 3 else 576
     if sample_rate <= 0:
         return None
@@ -120,8 +136,16 @@ def _clamp_mp3(data: bytes) -> Optional[Tuple[bytes, float]]:
             pos += 1
             continue
         hdr = struct.unpack(">I", data[pos : pos + 4])[0]
-        flen = _mp3_frame_len(hdr)
-        if not flen or flen < 4 or pos + flen > end:
+        params = _mp3_frame_params(hdr)
+        if params is None:
+            pos += 1
+            continue
+        v_id, s_idx, _sr, flen = params
+        # Reject (skip) frames that would invalidate the duration math.
+        if v_id != version_id or s_idx != sample_idx:
+            pos += 1
+            continue
+        if flen < 4 or pos + flen > end:
             pos += 1
             continue
         out.extend(data[pos : pos + flen])

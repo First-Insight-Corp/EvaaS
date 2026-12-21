@@ -100,6 +100,58 @@ assert clamped_mp3 != forged, "FAIL: original attacker MP3 forwarded to Groq"
 assert dur_mp3 <= MAX_AUDIO_DURATION_SECONDS + 0.05, dur_mp3
 assert len(clamped_mp3) < len(forged)
 
+
+def _mp3_hdr(*, version_id: int, bitrate_idx: int, sample_idx: int) -> bytes:
+    """Build a minimal Layer III frame header (no CRC)."""
+    # sync=0x7FF, layer=1 (Layer III), protection=1 (no CRC)
+    word = (
+        (0x7FF << 21)
+        | ((version_id & 0x3) << 19)
+        | (0x1 << 17)
+        | (0x1 << 16)
+        | ((bitrate_idx & 0xF) << 12)
+        | ((sample_idx & 0x3) << 10)
+    )
+    return struct.pack(">I", word)
+
+
+def _mixed_rate_mp3(slow_frames: int = 2000) -> bytes:
+    """
+    High sample-rate first frame (inflates the frame budget) followed by
+    MPEG2.5 / 8 kHz frames that play ~3× longer per frame than the budget assumes.
+    """
+    # MPEG1, 128 kbps, 48 kHz — short real-time per frame.
+    fast_hdr = _mp3_hdr(version_id=3, bitrate_idx=9, sample_idx=1)
+    # MPEG2.5, 64 kbps, 8 kHz — long real-time per frame.
+    slow_hdr = _mp3_hdr(version_id=0, bitrate_idx=8, sample_idx=2)
+    from chat_bot.Helper.audio_limits import _mp3_frame_len
+
+    fast_len = _mp3_frame_len(struct.unpack(">I", fast_hdr)[0])
+    slow_len = _mp3_frame_len(struct.unpack(">I", slow_hdr)[0])
+    assert fast_len and slow_len
+    body = bytearray(fast_len)
+    body[0:4] = fast_hdr
+    for _ in range(slow_frames):
+        frame = bytearray(slow_len)
+        frame[0:4] = slow_hdr
+        body.extend(frame)
+    return bytes(body)
+
+
+# Mixed MPEG version / sample-rate streams must not be billed as the first-frame math.
+mixed = _mixed_rate_mp3()
+if len(mixed) > MAX_TRANSCRIPT_INPUT_BYTES:
+    mixed = mixed[:MAX_TRANSCRIPT_INPUT_BYTES]
+clamped_mix, dur_mix = prepare_audio_for_transcription(mixed)
+assert dur_mix <= MAX_AUDIO_DURATION_SECONDS + 0.05, (
+    f"FAIL: mixed-rate MP3 reported {dur_mix}s (budget from first frame only)"
+)
+# Slow mismatched frames must not be copied into the Groq payload.
+slow_hdr = _mp3_hdr(version_id=0, bitrate_idx=8, sample_idx=2)
+assert slow_hdr not in clamped_mix[4:], (
+    "FAIL: clamp copied MPEG frames with a different sample rate than the first"
+)
+
 # MP4/WebM must fail closed — we cannot bound Groq's bill without a clamp.
 fake_mp4 = b"\x00\x00\x00\x18ftypisom" + b"\x00" * 1000
 try:
@@ -118,7 +170,13 @@ code = "\n".join(
 assert "def prepare_audio_for_transcription" in code
 assert "def _clamp_wav" in code
 assert "def _clamp_mp3" in code
-assert 'b"Xing"' not in code[code.find("def _clamp_mp3") : code.find("def _parse_wav_pcm")]
+clamp_fn = code[code.find("def _clamp_mp3") : code.find("def _parse_wav_pcm")]
+assert 'b"Xing"' not in clamp_fn
+assert "def _mp3_frame_params" in code
+# Must refuse to copy frames whose MPEG version / sample-rate index differ.
+assert "v_id != version_id" in clamp_fn.replace(" ", "") or (
+    "version_id" in clamp_fn and "sample_idx" in clamp_fn and "!=" in clamp_fn
+)
 assert "MAX_TRANSCRIPT_INPUT_BYTES" in code
 
 src = (ROOT / "transcribe" / "transcribe.py").read_text(
