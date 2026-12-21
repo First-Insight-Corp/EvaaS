@@ -1,5 +1,3 @@
-from langtrace_python_sdk import langtrace
-from langtrace_python_sdk.utils.with_root_span import with_langtrace_root_span
 from langchain_core.documents import Document
 from django.views.decorators.cache import never_cache
 from chat_bot.agent.rag_agent import agent_executor
@@ -11,15 +9,19 @@ import json
 from chromadb import PersistentClient
 # from chromadb.utils import Document
 
-import os as _os
+# Do not call langtrace.init() here. Default instrumentation exports prompt and
+# completion bodies (patient name, DOB, email, phone, appointments) to Langtrace's
+# hosted collector whenever LANGTRACE_API_KEY is set. PHI chat paths must not
+# ship model I/O to a third-party observability cloud.
+def with_langtrace_root_span(*_args, **_kwargs):
+    """No-op stand-in — keeps call sites stable without enabling Langtrace."""
 
-_langtrace_api_key = _os.environ.get("LANGTRACE_API_KEY", "")
-try:
-    langtrace.init(api_key=_langtrace_api_key)
-except Exception as _langtrace_err:
-    import logging as _logging
+    def _decorator(fn):
+        return fn
 
-    _logging.getLogger(__name__).warning("Langtrace init skipped: %s", _langtrace_err)
+    return _decorator
+
+
 import torch
 import os 
 import openai

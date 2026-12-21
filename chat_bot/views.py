@@ -63,7 +63,8 @@ from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated
 
 
-# Langtrace is initialized in llm_interface from LANGTRACE_API_KEY.
+# Do not initialize Langtrace here (or in llm_interface): default prompt capture
+# would export chatbot PHI to Langtrace's hosted collector.
 
 
 # Define log file path
