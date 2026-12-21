@@ -131,6 +131,7 @@ assert "clear_visitor_phi_state" in vp_src[
     + 800
 ]
 assert "PHI_OWNER_IDENTITY_KEY" in vp_src
+assert "BACKEND_TRANSCRIPT_OWNER_KEY" in vp_src
 assert "UserProfile" in vp_src and "ChatHistory" in vp_src
 
 print("OK: visitor PHI is tied to OTP identity lifetime")

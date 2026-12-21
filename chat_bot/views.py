@@ -1986,15 +1986,16 @@ def homeSessionApi(request):
             from chat_bot.Helper.verified_patient import (
                 ensure_visitor_phi_scope,
                 get_verified_identity,
+                identity_owns_backend_transcript,
             )
 
-            # Backend-restored transcripts are PHI — only return while OTP identity
-            # is still live for this visitor+bot (same lifetime as Redis/SQLite PHI).
+            # Backend-restored transcripts are PHI. A live OTP for this bot is not
+            # enough — require the same identity_id that previously CB_SaveChat'd
+            # under this guest JWT (new OTP cycles clear that stamp).
             ensure_visitor_phi_scope(session_id)
             identity = get_verified_identity(session_id)
-            otp_owns_transcript = bool(
-                identity
-                and str(identity.get("bot_id") or "") == str(website_id)
+            otp_owns_transcript = identity_owns_backend_transcript(
+                session_id, identity, str(website_id)
             )
             if issessionMessagesPresent and otp_owns_transcript:
                 json_str = json.dumps(sessionMessagesList)
@@ -2786,6 +2787,11 @@ def chat_history_api(path_var, token, request, session_id=None):
     # Checking if the request was successful
     if response.status_code in (200, 201):  # 200 OK or 201 Created
         api_logger.info("CB_SaveChat ok status=%s messages=%s", response.status_code, len(data))
+        # Stamp OTP authorship so homeSessionApi will not restore this transcript
+        # for a later OTP identity on the same guest JWT.
+        from chat_bot.Helper.verified_patient import mark_backend_transcript_owner
+
+        mark_backend_transcript_owner(sessionIdVar, bot_id=bot_id)
     else:
         api_logger.error("CB_SaveChat failed status=%s", response.status_code)
 

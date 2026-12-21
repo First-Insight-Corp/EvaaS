@@ -17,6 +17,10 @@ VERIFIED_IDENTITY_KEY = "verified_identity"
 OTP_CHALLENGE_KEY = "otp_challenge"
 # Ties visitor-keyed PHI (history / UserProfile) to the OTP identity that produced it.
 PHI_OWNER_IDENTITY_KEY = "phi_owner_identity_id"
+# Ties MaximEyes-restored sessionMessagesList to the OTP identity that saved it.
+# Mere presence of a live OTP for this bot is not enough — a new OTP cycle on the
+# same guest JWT clears local PHI but leaves the backend transcript restorable.
+BACKEND_TRANSCRIPT_OWNER_KEY = "backend_transcript_owner_identity_id"
 OTP_SUCCESS = "One-Time Password (OTP) validated successfully."
 # Absolute max age for OTP ownership on a guest JWT (shared kiosk / family PC).
 # Independent of Redis hash TTL — other session writes must not extend OTP life.
@@ -99,6 +103,7 @@ def clear_visitor_phi_state(session_id: Optional[str]) -> None:
         f"step{session_id}",
         f"step_{session_id}",
         PHI_OWNER_IDENTITY_KEY,
+        BACKEND_TRANSCRIPT_OWNER_KEY,
     ):
         try:
             redis_delete(session_id, key)
@@ -147,6 +152,50 @@ def ensure_visitor_phi_scope(session_id: Optional[str]) -> None:
         return
     if not identity or str(identity.get("identity_id") or "") != str(owner):
         clear_visitor_phi_state(session_id)
+
+
+def mark_backend_transcript_owner(
+    session_id: Optional[str], bot_id: Optional[str] = None
+) -> None:
+    """
+    Record that the current OTP identity authored backend chat for this visitor.
+
+    Called after a successful CB_SaveChat so homeSessionApi can refuse restore
+    when a later OTP identity on the same guest JWT would otherwise re-read it.
+    """
+    if not session_id or is_page_bootstrap_session(session_id):
+        return
+    identity = get_verified_identity(session_id)
+    if not identity or not identity.get("identity_id"):
+        return
+    if bot_id is not None and str(bot_id):
+        if str(identity.get("bot_id") or "") != str(bot_id):
+            return
+    redis_set(
+        session_id,
+        BACKEND_TRANSCRIPT_OWNER_KEY,
+        str(identity["identity_id"]),
+    )
+
+
+def identity_owns_backend_transcript(
+    session_id: Optional[str],
+    identity: Optional[dict[str, Any]],
+    bot_id: str,
+) -> bool:
+    """
+    True only when this live OTP identity both matches the bot and previously
+    saved the backend transcript (stamp set by mark_backend_transcript_owner).
+    """
+    if not session_id or not identity:
+        return False
+    if str(identity.get("bot_id") or "") != str(bot_id):
+        return False
+    iid = str(identity.get("identity_id") or "")
+    if not iid:
+        return False
+    owner = redis_get(session_id, BACKEND_TRANSCRIPT_OWNER_KEY)
+    return str(owner or "") == iid
 
 
 def get_verified_identity(session_id: str) -> Optional[dict[str, Any]]:

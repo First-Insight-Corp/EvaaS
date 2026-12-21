@@ -1,6 +1,9 @@
-"""Fails if homeSessionApi restores sessionMessagesList after OTP expiry."""
+"""Fails if homeSessionApi restores sessionMessagesList for the wrong OTP identity."""
 from pathlib import Path
 import re
+import sys
+import time
+from types import ModuleType
 
 ROOT = Path(__file__).resolve().parents[1]
 views = (ROOT / "views.py").read_text(encoding="utf-8", errors="replace")
@@ -20,6 +23,7 @@ for needle in (
     "get_verified_identity",
     "ensure_visitor_phi_scope",
     "sessionMessagesList",
+    "identity_owns_backend_transcript",
 ):
     if needle not in body:
         print(f"FAIL: homeSessionApi missing {needle}")
@@ -37,17 +41,159 @@ if re.search(
 else:
     print("OK: transcript restore is not flag-only")
 
-if "otp_owns_transcript" not in body and "get_verified_identity" not in body:
-    print("FAIL: no OTP ownership check before returning transcript")
+# Must not treat "any OTP for this bot" as ownership of the backend transcript.
+if re.search(
+    r"otp_owns_transcript\s*=\s*bool\(\s*\n?\s*identity\s*\n?\s*and\s+str\(identity\.get\([\"']bot_id",
+    body,
+):
+    print("FAIL: still gates restore on bot-scoped OTP presence alone")
+    fail = True
+else:
+    print("OK: restore not gated on bot-scoped OTP alone")
+
+if "otp_owns_transcript" not in body and "identity_owns_backend_transcript" not in body:
+    print("FAIL: no OTP authorship check before returning transcript")
     fail = True
 
-# Structural: null out transcript when OTP missing.
+# Structural: null out transcript when OTP missing / wrong author.
 if "json_str = None" not in body:
     print("FAIL: never clears sessionMessagesList when OTP absent")
     fail = True
 else:
     print("OK: can return null transcript")
 
+# CB_SaveChat must stamp authorship after a successful save.
+chat_hist = re.search(
+    r"^def chat_history_api\(.*?\n(?=^def |\Z)",
+    views,
+    re.M | re.S,
+)
+assert chat_hist, "missing chat_history_api"
+hist_body = "\n".join(
+    ln for ln in chat_hist.group(0).splitlines() if not ln.lstrip().startswith("#")
+)
+if "mark_backend_transcript_owner" not in hist_body:
+    print("FAIL: chat_history_api never stamps backend transcript owner")
+    fail = True
+else:
+    print("OK: CB_SaveChat stamps transcript owner")
+
+# Behavioral: new OTP on same JWT must not own prior backend transcript.
+sys.path.insert(0, str(ROOT.parents[0]))
+
+
+class _FakeRedis:
+    def __init__(self) -> None:
+        self.store: dict = {}
+
+    def set(self, session_id: str, key: str, value, expire_seconds: int = 3600) -> None:
+        self.store[(session_id, key)] = value
+
+    def get(self, session_id: str, key: str, default=None):
+        return self.store.get((session_id, key), default)
+
+    def delete(self, session_id: str, key: str) -> None:
+        self.store.pop((session_id, key), None)
+
+    def hset_cas_identity(
+        self,
+        session_id: str,
+        key: str,
+        expected_identity_id: str,
+        new_value: dict,
+        expire_seconds: int = 3600,
+    ) -> bool:
+        cur = self.get(session_id, key)
+        if not isinstance(cur, dict):
+            return False
+        if str(cur.get("identity_id") or "") != str(expected_identity_id):
+            return False
+        self.set(session_id, key, new_value, expire_seconds)
+        return True
+
+
+fake = _FakeRedis()
+stub = ModuleType("chat_bot.redis_session")
+stub.redis_set = fake.set  # type: ignore[attr-defined]
+stub.redis_get = fake.get  # type: ignore[attr-defined]
+stub.redis_delete = fake.delete  # type: ignore[attr-defined]
+stub.redis_hset_cas_identity = fake.hset_cas_identity  # type: ignore[attr-defined]
+sys.modules["chat_bot.redis_session"] = stub
+sys.modules.setdefault("chat_bot.redis_client", ModuleType("chat_bot.redis_client"))
+
+from chat_bot.Helper import verified_patient as vp  # noqa: E402
+
+sid = "visitor-shared-browser-transcript"
+bot = "bot-1"
+
+
+def _otp(phone: str) -> dict:
+    vp.remember_otp_challenge(
+        sid,
+        phone=phone,
+        email="",
+        is_sms=True,
+        is_email=False,
+        bot_id=bot,
+        account_id="acct-1",
+    )
+    vp.store_otp_verified_identity(
+        sid,
+        "demo",
+        {
+            "first_name": "Pat",
+            "last_name": "ient",
+            "phone_number": phone,
+            "email_id": "",
+            "dob": "01/01/1990",
+        },
+        bot_id=bot,
+        account_id="acct-1",
+    )
+    identity = vp.get_verified_identity(sid)
+    assert identity is not None
+    return identity
+
+
+patient_a = _otp("+15551112222")
+vp.mark_backend_transcript_owner(sid, bot_id=bot)
+assert vp.identity_owns_backend_transcript(sid, patient_a, bot), (
+    "FAIL: author should own their stamped transcript"
+)
+
+# New OTP cycle (patient B) clears local PHI + transcript stamp.
+patient_b = _otp("+15553334444")
+assert patient_a["identity_id"] != patient_b["identity_id"]
+assert fake.get(sid, vp.BACKEND_TRANSCRIPT_OWNER_KEY) is None, (
+    "FAIL: new OTP left backend transcript owner stamp"
+)
+assert not vp.identity_owns_backend_transcript(sid, patient_b, bot), (
+    "FAIL: later OTP identity can restore prior patient's backend transcript"
+)
+
+# Patient B must save under their own identity before restore is allowed.
+vp.mark_backend_transcript_owner(sid, bot_id=bot)
+assert vp.identity_owns_backend_transcript(sid, patient_b, bot)
+assert not vp.identity_owns_backend_transcript(sid, patient_a, bot)
+
+# Expiry must drop the stamp with the rest of PHI.
+stale = dict(patient_b)
+stale["verified_at"] = time.time() - (vp.VERIFIED_IDENTITY_MAX_AGE_SECONDS + 10)
+fake.set(sid, vp.VERIFIED_IDENTITY_KEY, stale)
+assert vp.get_verified_identity(sid) is None
+assert fake.get(sid, vp.BACKEND_TRANSCRIPT_OWNER_KEY) is None, (
+    "FAIL: transcript owner stamp survived OTP expiry"
+)
+
+vp_src = (ROOT / "Helper" / "verified_patient.py").read_text(
+    encoding="utf-8", errors="replace"
+)
+assert "BACKEND_TRANSCRIPT_OWNER_KEY" in vp_src
+assert "BACKEND_TRANSCRIPT_OWNER_KEY" in vp_src[
+    vp_src.find("def clear_visitor_phi_state") : vp_src.find("def clear_visitor_phi_state")
+    + 900
+], "FAIL: clear_visitor_phi_state does not scrub transcript owner"
+
 if fail:
     raise SystemExit(1)
-print("OK: homeSessionApi ties sessionMessagesList to OTP identity lifetime")
+print("OK: homeSessionApi ties sessionMessagesList to transcript-author OTP identity")
