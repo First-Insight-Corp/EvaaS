@@ -1,4 +1,10 @@
-"""Bounds on untrusted audio before paid speech-to-text."""
+"""Bounds on untrusted audio before paid speech-to-text.
+
+Duration must not come from attacker-writable container tags (Xing frame
+count, mvhd, WebM Duration, etc.). Those are ignored. We derive duration from
+bitstream structure and a size-based floor so a forged short header cannot
+hide hours of media that Groq would still decode and bill.
+"""
 from __future__ import annotations
 
 import io
@@ -8,6 +14,26 @@ from typing import Optional
 
 # Chatbot voice notes — long low-bitrate files burn Groq quota under the size cap.
 MAX_AUDIO_DURATION_SECONDS = 120.0
+# Dense encodings are billed shorter per byte; use as a duration *floor* so a
+# large blob cannot claim to be a short clip via metadata alone.
+_MAX_AUDIO_BITRATE_BPS = 320_000
+# If even at a low speech bitrate the file cannot exceed the cap, accept without
+# a full structural parse (small browser voice notes / WebM).
+_MIN_SPEECH_BITRATE_BPS = 8_000
+
+
+def _size_duration_floor(data: bytes) -> float:
+    """Lower bound on playable duration from size at max plausible bitrate."""
+    if not data:
+        return 0.0
+    return (len(data) * 8.0) / float(_MAX_AUDIO_BITRATE_BPS)
+
+
+def _size_duration_ceiling(data: bytes) -> float:
+    """Upper bound on playable duration from size at min speech bitrate."""
+    if not data:
+        return 0.0
+    return (len(data) * 8.0) / float(_MIN_SPEECH_BITRATE_BPS)
 
 
 def _skip_id3v2(data: bytes) -> int:
@@ -60,6 +86,7 @@ def _mp3_frame_len(header: int) -> Optional[int]:
 
 
 def _mp3_duration(data: bytes) -> Optional[float]:
+    """Count MPEG frames in the bitstream — never trust Xing/Info tags."""
     offset = _skip_id3v2(data)
     # Scan for first frame sync (bound work).
     limit = min(len(data) - 4, offset + 256 * 1024)
@@ -83,73 +110,88 @@ def _mp3_duration(data: bytes) -> Optional[float]:
     if sample_rate <= 0:
         return None
 
-    # Xing / Info tag often sits after the side info.
-    side = 32 if version_id == 3 else 17
-    # mono vs stereo: channel mode bits 7-6 of byte 3
-    channel_mode = (header >> 6) & 0x3
-    if channel_mode == 3:  # mono
-        side = 17 if version_id == 3 else 9
-    xing_at = i + 4 + side
-    if xing_at + 12 <= len(data) and data[xing_at : xing_at + 4] in (b"Xing", b"Info"):
-        flags = struct.unpack(">I", data[xing_at + 4 : xing_at + 8])[0]
-        pos = xing_at + 8
-        if flags & 0x1 and pos + 4 <= len(data):
-            frames = struct.unpack(">I", data[pos : pos + 4])[0]
-            if frames > 0:
-                return (frames * samples_per_frame) / float(sample_rate)
-
-    # Fallback: walk frames with a hard byte budget (not full-file O(n) unbounded).
+    # Walk the whole payload. Xing/Info "frames" fields are attacker-controlled
+    # and must not short-circuit this count.
     frames = 0
     pos = i
-    end = min(len(data), i + 2 * 1024 * 1024)
+    end = len(data)
+    max_frames = int(MAX_AUDIO_DURATION_SECONDS * sample_rate / samples_per_frame) + 64
     while pos + 4 <= end:
         if data[pos] != 0xFF or (data[pos + 1] & 0xE0) != 0xE0:
             pos += 1
             continue
         hdr = struct.unpack(">I", data[pos : pos + 4])[0]
         flen = _mp3_frame_len(hdr)
-        if not flen or flen < 4 or pos + flen > len(data):
+        if not flen or flen < 4 or pos + flen > end:
             pos += 1
             continue
         frames += 1
         pos += flen
-        if frames >= 200000:
-            break
+        # Past the paid budget — no need to keep counting for a precise value.
+        if frames >= max_frames:
+            return (frames * samples_per_frame) / float(sample_rate)
     if frames <= 0:
         return None
-    # If we only scanned a prefix, scale by file size (CBR-ish upper bound).
-    scanned = max(pos - i, 1)
-    payload = max(len(data) - i, scanned)
-    scale = payload / float(scanned)
-    return (frames * samples_per_frame * scale) / float(sample_rate)
+    return (frames * samples_per_frame) / float(sample_rate)
 
 
 def _wav_duration(data: bytes) -> Optional[float]:
+    """Duration from PCM data size and fmt — not a forged fact chunk alone."""
     if len(data) < 12 or data[0:4] != b"RIFF" or data[8:12] != b"WAVE":
         return None
-    try:
-        with wave.open(io.BytesIO(data), "rb") as wf:
-            rate = wf.getframerate()
-            frames = wf.getnframes()
-            if rate <= 0 or frames < 0:
-                return None
-            return frames / float(rate)
-    except Exception:
+    pos = 12
+    fmt_rate = 0
+    fmt_channels = 0
+    fmt_width = 0
+    data_bytes = 0
+    while pos + 8 <= len(data):
+        chunk_id = data[pos : pos + 4]
+        chunk_size = struct.unpack("<I", data[pos + 4 : pos + 8])[0]
+        body = pos + 8
+        if body + chunk_size > len(data):
+            break
+        if chunk_id == b"fmt " and chunk_size >= 16:
+            fmt_channels = struct.unpack("<H", data[body + 2 : body + 4])[0]
+            fmt_rate = struct.unpack("<I", data[body + 4 : body + 8])[0]
+            fmt_width = struct.unpack("<H", data[body + 14 : body + 16])[0] // 8
+        elif chunk_id == b"data":
+            data_bytes = chunk_size
+            break
+        # Chunks are word-aligned.
+        pos = body + chunk_size + (chunk_size & 1)
+    if fmt_rate < 8000 or fmt_rate > 48000:
         return None
+    if fmt_channels < 1 or fmt_channels > 2 or fmt_width < 1 or fmt_width > 4:
+        return None
+    if data_bytes <= 0:
+        # Fall back to wave module only for structure; still capped by size floor.
+        try:
+            with wave.open(io.BytesIO(data), "rb") as wf:
+                rate = wf.getframerate()
+                frames = wf.getnframes()
+                if rate < 8000 or rate > 48000 or frames < 0:
+                    return None
+                return frames / float(rate)
+        except Exception:
+            return None
+    frame_bytes = fmt_channels * fmt_width
+    if frame_bytes <= 0:
+        return None
+    frames = data_bytes // frame_bytes
+    return frames / float(fmt_rate)
 
 
-def _mp4_duration(data: bytes) -> Optional[float]:
-    """Read movie header (mvhd) duration from MP4/M4A/MOV."""
+def _mp4_duration_from_stts(data: bytes) -> Optional[float]:
+    """Sum sample table (stts) durations — do not trust mvhd alone."""
     if len(data) < 8:
         return None
-    # Quick brand check
-    if data[4:8] not in (b"ftyp", b"mdat", b"moov", b"free", b"wide", b"skip"):
-        # Still may be a bare moov — allow scan below.
-        pass
 
-    def walk(buf: bytes, start: int, end: int, depth: int = 0) -> Optional[float]:
-        if depth > 12:
-            return None
+    timescale_holder: dict[str, int] = {"mdhd": 0}
+    stts_ticks_holder: dict[str, int] = {"ticks": 0}
+
+    def walk(buf: bytes, start: int, end: int, depth: int = 0) -> None:
+        if depth > 16:
+            return
         pos = start
         while pos + 8 <= end:
             size = struct.unpack(">I", buf[pos : pos + 4])[0]
@@ -163,84 +205,111 @@ def _mp4_duration(data: bytes) -> Optional[float]:
             else:
                 header = 8
             if size < header or pos + size > end:
-                return None
+                return
             body_start = pos + header
             body_end = pos + size
-            if typ == b"moov" or typ == b"trak" or typ == b"mdia":
-                found = walk(buf, body_start, body_end, depth + 1)
-                if found is not None:
-                    return found
-            elif typ == b"mvhd" and body_end - body_start >= 20:
+            if typ in (b"moov", b"trak", b"mdia", b"minf", b"stbl"):
+                walk(buf, body_start, body_end, depth + 1)
+            elif typ == b"mdhd" and body_end - body_start >= 20:
                 version = buf[body_start]
                 try:
                     if version == 0 and body_end - body_start >= 20:
-                        timescale = struct.unpack(
+                        timescale_holder["mdhd"] = struct.unpack(
                             ">I", buf[body_start + 12 : body_start + 16]
                         )[0]
-                        duration = struct.unpack(
-                            ">I", buf[body_start + 16 : body_start + 20]
-                        )[0]
-                    elif version == 1 and body_end - body_start >= 32:
-                        timescale = struct.unpack(
+                    elif version == 1 and body_end - body_start >= 28:
+                        timescale_holder["mdhd"] = struct.unpack(
                             ">I", buf[body_start + 20 : body_start + 24]
                         )[0]
-                        duration = struct.unpack(
-                            ">Q", buf[body_start + 24 : body_start + 32]
-                        )[0]
-                    else:
-                        timescale = 0
-                        duration = 0
                 except Exception:
-                    return None
-                if timescale > 0:
-                    return duration / float(timescale)
+                    pass
+            elif typ == b"stts" and body_end - body_start >= 8:
+                # version/flags (4) + entry_count (4) + entries
+                try:
+                    entry_count = struct.unpack(
+                        ">I", buf[body_start + 4 : body_start + 8]
+                    )[0]
+                    p = body_start + 8
+                    ticks = 0
+                    # Bound work — forged huge entry_count must not hang us.
+                    max_entries = min(entry_count, 100_000)
+                    for _ in range(max_entries):
+                        if p + 8 > body_end:
+                            break
+                        sample_count, sample_delta = struct.unpack(
+                            ">II", buf[p : p + 8]
+                        )
+                        ticks += int(sample_count) * int(sample_delta)
+                        p += 8
+                    stts_ticks_holder["ticks"] = max(
+                        stts_ticks_holder["ticks"], ticks
+                    )
+                except Exception:
+                    pass
             pos += size
-        return None
 
-    return walk(data, 0, len(data))
+    walk(data, 0, len(data))
+    timescale = timescale_holder["mdhd"]
+    ticks = stts_ticks_holder["ticks"]
+    if timescale <= 0 or ticks <= 0:
+        return None
+    return ticks / float(timescale)
 
 
 def _webm_duration(data: bytes) -> Optional[float]:
-    """Best-effort WebM/Matroska Info.Duration (float, EBML id 0x4489)."""
-    if len(data) < 4 or data[0:4] != b"\x1a\x45\xdf\xa3":
-        # May still be a segment without EBML header in slice — require DocType cue.
-        if b"webm" not in data[:64].lower() and b"matroska" not in data[:64].lower():
-            if data[0:4] != b"\x18\x53\x80\x67":  # Segment
-                return None
-    # Search a bounded prefix for Duration element 0x4489 + float64/float32.
-    window = data[: min(len(data), 512 * 1024)]
-    needle = b"\x44\x89"
-    start = 0
-    while True:
-        idx = window.find(needle, start)
-        if idx < 0 or idx + 2 >= len(window):
-            return None
-        # EBML size: single-byte lengths are common for float (0x88 = 8 bytes).
-        size_byte = window[idx + 2]
-        if size_byte == 0x88 and idx + 11 <= len(window):
-            return struct.unpack(">d", window[idx + 3 : idx + 11])[0]
-        if size_byte == 0x84 and idx + 7 <= len(window):
-            return struct.unpack(">f", window[idx + 3 : idx + 7])[0]
-        start = idx + 2
+    """
+    WebM Info.Duration is attacker-controlled and ignored.
+
+    Only accept when the file is small enough that even at a low speech bitrate
+    it cannot exceed MAX_AUDIO_DURATION_SECONDS; otherwise fail closed.
+    """
+    if len(data) < 4:
+        return None
+    looks_webm = (
+        data[0:4] == b"\x1a\x45\xdf\xa3"
+        or data[0:4] == b"\x18\x53\x80\x67"
+        or b"webm" in data[:64].lower()
+        or b"matroska" in data[:64].lower()
+    )
+    if not looks_webm:
+        return None
+    ceiling = _size_duration_ceiling(data)
+    if ceiling <= MAX_AUDIO_DURATION_SECONDS:
+        # Safe upper bound — return ceiling so the gate still has a number.
+        return ceiling
+    # Large WebM cannot be verified without trusting Duration / full demux.
+    return None
 
 
 def audio_duration_seconds(data: bytes) -> float:
     """
-    Return audio duration in seconds.
+    Return a non-understated audio duration in seconds.
 
-    Raises ValueError if the container cannot be parsed — fail closed so
-    unknown long low-bitrate blobs cannot skip the duration gate.
+    Raises ValueError if the container cannot be verified — fail closed so
+    unknown long low-bitrate blobs cannot skip the duration gate via forged
+    headers.
     """
     if not data:
         raise ValueError("Empty audio file.")
-    for parser in (_wav_duration, _mp3_duration, _mp4_duration, _webm_duration):
+    floor = _size_duration_floor(data)
+    # Huge blobs are over budget even at max bitrate — no need to parse tags.
+    if floor > MAX_AUDIO_DURATION_SECONDS:
+        return floor
+
+    parsed: Optional[float] = None
+    for parser in (_wav_duration, _mp3_duration, _mp4_duration_from_stts, _webm_duration):
         try:
             dur = parser(data)
         except Exception:
             dur = None
         if dur is not None and dur >= 0:
-            return float(dur)
-    raise ValueError("Unsupported or unreadable audio format.")
+            parsed = float(dur)
+            break
+    if parsed is None:
+        # Unverified container larger than the safe size ceiling.
+        raise ValueError("Unsupported or unreadable audio format.")
+    # Never allow metadata/structure to report less than the size floor.
+    return max(parsed, floor)
 
 
 def ensure_audio_duration_allowed(data: bytes) -> float:
