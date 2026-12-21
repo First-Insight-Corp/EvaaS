@@ -62,6 +62,25 @@ try:
 except ValueError:
     pass
 
+# Lists / display-name forms must not reach CB_SendOTP as one "verified" mailbox.
+for bad in (
+    "victim@clinic.com,attacker@evil.test",
+    "victim@clinic.com;attacker@evil.test",
+    "Name <victim@clinic.com>",
+    "a@b@clinic.com",
+):
+    assert vp._norm_email(bad) == "", bad
+    try:
+        vp.require_single_mailbox_email(bad)
+        raise SystemExit(f"FAIL: list/display email accepted: {bad!r}")
+    except ValueError:
+        pass
+    try:
+        vp.select_single_otp_channel("", bad)
+        raise SystemExit(f"FAIL: select_single accepted list/display: {bad!r}")
+    except ValueError:
+        pass
+
 try:
     vp.select_single_otp_channel("", "patient+tag@example.com")
     raise SystemExit("FAIL: select_single accepted plus-alias")

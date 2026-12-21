@@ -1,6 +1,7 @@
 """Server-side binding of OTP-verified visitor → practice/contact/patient."""
 from __future__ import annotations
 
+import re
 import secrets
 import time
 import uuid
@@ -61,23 +62,55 @@ def _norm_phone(phone: Optional[str]) -> str:
     return digits[-10:] if len(digits) >= 10 else digits
 
 
-def _norm_email(email: Optional[str]) -> str:
-    """
-    Contact form for OTP identity / proved email.
+# Single addr@domain only — reject list/display forms before they reach CB_SendOTP.
+# Mailers that treat the recipient as an address list would otherwise send
+# attacker-written HTML to several third parties under the practice brand.
+_EMAIL_LIST_OR_DISPLAY_RE = re.compile(r'[\s,;:<>()\[\]\\"\']')
+# Plus allowed here for identity/mailbox-key forms; OTP delivery still rejects +.
+_EMAIL_LOCAL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9._%+/-]*[a-z0-9])?$", re.I)
+_EMAIL_DOMAIN_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$",
+    re.I,
+)
 
-    Only whitespace-trim + lowercase. Do not strip plus-tags or Gmail dots here —
-    those collapse aliases that were never submitted for delivery, and must not
-    become the address OTP is treated as having proved.
+
+def _single_mailbox_shape(email: Optional[str]) -> str:
+    """
+    Return addr@domain if email is exactly one simple mailbox; else "".
+
+    Rejects commas/semicolons/whitespace (address lists), angle-bracket /
+    display-name forms, quotes, and strings with more than one @.
+    Does not strip plus-tags — callers that forbid aliases check separately.
     """
     if not email or str(email).strip().lower() in ("", "na"):
         return ""
     addr = str(email).strip().lower()
-    if "@" not in addr:
-        return addr
+    # Exact one @ — "a@b@c" and list/display punctuation never parse as one box.
+    if addr.count("@") != 1:
+        return ""
+    if _EMAIL_LIST_OR_DISPLAY_RE.search(addr):
+        return ""
     local, _, domain = addr.partition("@")
     if not local or not domain:
         return ""
+    if ".." in local or ".." in domain:
+        return ""
+    if not _EMAIL_LOCAL_RE.fullmatch(local):
+        return ""
+    if not _EMAIL_DOMAIN_RE.fullmatch(domain):
+        return ""
     return f"{local}@{domain}"
+
+
+def _norm_email(email: Optional[str]) -> str:
+    """
+    Contact form for OTP identity / proved email.
+
+    Only a single simple mailbox survives (trim + lowercase). Do not strip
+    plus-tags or Gmail dots here — those collapse aliases that were never
+    submitted for delivery. Multi-address / display-name forms become "".
+    """
+    return _single_mailbox_shape(email)
 
 
 def _email_mailbox_key(email: Optional[str]) -> str:
@@ -110,11 +143,20 @@ def require_single_mailbox_email(email: Optional[str]) -> str:
     """
     OTP may only target one unambiguous mailbox.
 
-    Plus-aliases (local+tag@domain) are rejected: delivery may go to a mailbox
-    the submitter controls while identity matching previously claimed the
-    base address after _norm_email stripped the tag.
+    Rejects address lists, display-name / angle-bracket forms, and multiple @
+    (mailers may treat those as several recipients). Plus-aliases
+    (local+tag@domain) are also rejected: delivery may go to a mailbox the
+    submitter controls while identity matching claimed another form.
     """
-    proved = _norm_email(email)
+    raw = str(email or "").strip()
+    # Reject list/display shapes on the raw string before normalization so
+    # "a@x.com, b@y.com" never becomes a single proved mailbox.
+    if raw.count("@") != 1 or _EMAIL_LIST_OR_DISPLAY_RE.search(raw):
+        raise ValueError(
+            "Email address must be a single mailbox (lists and display names "
+            "are not allowed)"
+        )
+    proved = _norm_email(raw)
     if not proved or "@" not in proved:
         raise ValueError("Valid email required for OTP")
     local, _, _domain = proved.partition("@")

@@ -155,6 +155,22 @@ try:
 except ValueError:
     pass
 assert require_single_mailbox_email("Victim@Example.com") == "victim@example.com"
+# Address lists / display-name forms must never become a proved OTP mailbox.
+for bad in (
+    "a@x.com,b@y.com",
+    "a@x.com; b@y.com",
+    "a@x.com b@y.com",
+    "Name <a@x.com>",
+    "<a@x.com>",
+    "a@b@c.com",
+    "a@x.com\nb@y.com",
+):
+    assert _norm_email(bad) == "", bad
+    try:
+        require_single_mailbox_email(bad)
+        raise SystemExit(f"FAIL: multi/display email accepted for OTP: {bad!r}")
+    except ValueError:
+        pass
 
 try:
     _otp_attempt_keys("sess-1", "p", data={"email_id": "attacker@x.com"})
