@@ -114,6 +114,7 @@ from chat_bot.Helper.verified_patient import (  # noqa: E402
     generate_otp_code,
     get_otp_challenge,
     otp_code_is_well_formed,
+    _norm_email,
     otp_recipient_key,
     otp_send_blocked,
     release_otp_send_shared,
@@ -138,6 +139,16 @@ assert "otp_fail_recipient_ip_daily:email:victim@example.com:203.0.113.1" in a
 assert "otp_fail_code:sess-1:cid-test" in a
 assert all("lifetime" not in k for k in a)
 assert otp_recipient_key(challenge) == "email:victim@example.com"
+# Recipient-wide budgets must key on the mailbox, not plus-tag / Gmail-dot variants.
+assert _norm_email("Victim+otp@Example.com") == "victim@example.com"
+assert _norm_email("victim+billing@example.com") == "victim@example.com"
+assert _norm_email("u.s.er+tag@gmail.com") == "user@gmail.com"
+assert _norm_email("user@googlemail.com") == "user@gmail.com"
+assert otp_recipient_key(
+    {"is_email": True, "is_sms": False, "email": _norm_email("victim+a@example.com")}
+) == otp_recipient_key(
+    {"is_email": True, "is_sms": False, "email": _norm_email("victim@example.com")}
+)
 
 try:
     _otp_attempt_keys("sess-1", "p", data={"email_id": "attacker@x.com"})
@@ -476,6 +487,36 @@ assert not reserve_otp_send(
     account_id="account-email",
 ), "FAIL: account email OTP budget missing"
 
+# Plus-tag aliases of one mailbox must share the recipient-wide send budget.
+_store.clear()
+_cache_data.clear()
+victim_mailbox = "floodtarget@example.com"
+for i in range(MAX_OTP_SENDS_PER_RECIPIENT):
+    tagged = _norm_email(f"floodtarget+tag{i}@example.com")
+    assert tagged == victim_mailbox, tagged
+    assert reserve_otp_send(
+        f"sess-alias-{i}",
+        {
+            "is_sms": False,
+            "is_email": True,
+            "phone": "",
+            "email": tagged,
+        },
+        client_ip=f"198.51.100.{i + 10}",
+        account_id="account-alias",
+    ), i
+assert not reserve_otp_send(
+    "sess-alias-extra",
+    {
+        "is_sms": False,
+        "is_email": True,
+        "phone": "",
+        "email": _norm_email("floodtarget+other@example.com"),
+    },
+    client_ip="203.0.113.55",
+    account_id="account-alias",
+), "FAIL: plus-tag aliases got separate recipient OTP send budgets"
+
 # Rotating recipients on one IP hits the per-IP shared SMS cap (cannot drain tenant).
 _store.clear()
 _cache_data.clear()
@@ -720,6 +761,11 @@ assert "in_ALLOWED_US_CA_NANP_NPA" in code.replace(" ", "")
 assert "_BLOCKED_NANP_NPA" not in code
 assert "otp_send_ip:" in code
 assert "clear_otp_challenge(session_id)" in code
+# Email recipient keys must strip +tags (and Gmail dots), not only lower/strip.
+norm_fn = code[code.find("def _norm_email") : code.find("def _norm_name")]
+norm_compact = norm_fn.replace(" ", "")
+assert 'split("+",1)' in norm_compact or "split('+',1)" in norm_compact
+assert "gmail.com" in norm_fn
 # Shared / recipient-wide budgets must not be bumped before caller-scoped checks.
 fn = code[code.find("def reserve_otp_send") : code.find("def record_otp_send")]
 assert fn.find("_otp_send_session_key") < fn.find("_otp_send_recipient_global_key")

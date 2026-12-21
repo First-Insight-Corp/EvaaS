@@ -46,9 +46,33 @@ def _norm_phone(phone: Optional[str]) -> str:
 
 
 def _norm_email(email: Optional[str]) -> str:
+    """
+    Canonical mailbox form for OTP identity and recipient-wide rate limits.
+
+    Whitespace-trim + lowercase alone is not enough: local+tag@domain and
+    local@domain deliver to the same mailbox at most providers, and must share
+    one send/guess budget. Gmail/Googlemail also ignore dots in the local part.
+    """
     if not email or str(email).strip().lower() in ("", "na"):
         return ""
-    return str(email).strip().lower()
+    addr = str(email).strip().lower()
+    if "@" not in addr:
+        return addr
+    local, _, domain = addr.partition("@")
+    if not local or not domain:
+        return ""
+    # RFC 5233 subaddressing — everything after + is a tag, not a new mailbox.
+    if "+" in local:
+        local = local.split("+", 1)[0]
+    if not local:
+        return ""
+    # Gmail treats dots as insignificant and googlemail.com as gmail.com.
+    if domain in ("gmail.com", "googlemail.com"):
+        local = local.replace(".", "")
+        domain = "gmail.com"
+        if not local:
+            return ""
+    return f"{local}@{domain}"
 
 
 def _norm_name(value: Optional[str]) -> str:
