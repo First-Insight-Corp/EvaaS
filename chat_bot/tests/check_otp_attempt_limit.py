@@ -477,22 +477,29 @@ assert reserve_otp_send(
     account_id="account-a",
 ), "FAIL: other IP blocked after attacker burned recipient+IP (recipient-wide DoS)"
 
-# Email OTP has account/global aggregate caps (not SMS-only).
+# Email tenant/global counters are soft — multi-IP traffic past the old hard
+# watermark must not 429 every patient of the practice.
 _store.clear()
 _cache_data.clear()
-for i in range(MAX_OTP_EMAIL_PER_PRACTICE_PER_HOUR):
-    assert reserve_otp_send(
-        f"sess-e-{i}",
-        {
-            "is_sms": False,
-            "is_email": True,
-            "phone": "",
-            "email": f"user{i}@example.com",
-        },
-        client_ip=f"198.51.100.{(i % 200) + 1}",
-        account_id="account-email",
-    ), i
-assert not reserve_otp_send(
+email_ips = (
+    MAX_OTP_EMAIL_PER_PRACTICE_PER_HOUR // MAX_OTP_SHARED_EMAIL_PER_IP_PER_HOUR
+) + 2
+email_n = 0
+for ip_i in range(email_ips):
+    for j in range(MAX_OTP_SHARED_EMAIL_PER_IP_PER_HOUR):
+        assert reserve_otp_send(
+            f"sess-e-{ip_i}-{j}",
+            {
+                "is_sms": False,
+                "is_email": True,
+                "phone": "",
+                "email": f"user{email_n}@example.com",
+            },
+            client_ip=f"198.51.100.{(ip_i % 200) + 1}",
+            account_id="account-email",
+        ), (ip_i, j)
+        email_n += 1
+assert reserve_otp_send(
     "sess-e-extra",
     {
         "is_sms": False,
@@ -502,7 +509,7 @@ assert not reserve_otp_send(
     },
     client_ip="203.0.113.44",
     account_id="account-email",
-), "FAIL: account email OTP budget missing"
+), "FAIL: soft tenant email counter still fail-closes multi-IP traffic"
 
 # Plus-tag aliases of one mailbox must share the recipient+IP send budget
 # (otp_recipient_key uses _email_mailbox_key even when identity forbids + at send).
@@ -580,35 +587,47 @@ assert not reserve_otp_send(
     account_id="account-c",
 ), "FAIL: premium/toll-free SMS destination accepted"
 
-# Account SMS budget bounds billable sends across reminted visitors/IPs.
+# Tenant/global SMS counters must not fail-close: a handful of IPs each at the
+# per-IP shared cap would otherwise lock every patient of the practice (429).
 _store.clear()
 _cache_data.clear()
-for i in range(MAX_OTP_SMS_PER_PRACTICE_PER_HOUR):
-    assert reserve_otp_send(
-        f"sess-p-{i}",
-        {
-            "is_sms": True,
-            "is_email": False,
-            "phone": f"212100{i:04d}"[-10:],
-            "email": "",
-        },
-        client_ip=f"198.51.100.{(i % 200) + 1}",
-        account_id="account-budget",
-    ), i
-assert not reserve_otp_send(
+ips_needed = (
+    MAX_OTP_SMS_PER_PRACTICE_PER_HOUR // MAX_OTP_SHARED_SMS_PER_IP_PER_HOUR
+) + 2
+send_n = 0
+for ip_i in range(ips_needed):
+    for j in range(MAX_OTP_SHARED_SMS_PER_IP_PER_HOUR):
+        assert reserve_otp_send(
+            f"sess-multi-{ip_i}-{j}",
+            {
+                "is_sms": True,
+                "is_email": False,
+                "phone": f"2121{send_n:06d}"[-10:],
+                "email": "",
+            },
+            client_ip=f"198.51.100.{(ip_i % 200) + 1}",
+            account_id="account-budget",
+        ), (ip_i, j)
+        send_n += 1
+assert (
+    int(_cache_data.get(_otp_send_account_key("account-budget")) or 0)
+    > MAX_OTP_SMS_PER_PRACTICE_PER_HOUR
+), "FAIL: expected soft tenant counter to exceed old hard watermark"
+# A fresh IP must still send — tenant/global are not deny gates.
+assert reserve_otp_send(
     "sess-p-extra",
     {"is_sms": True, "is_email": False, "phone": "2128887777", "email": ""},
     client_ip="203.0.113.99",
     account_id="account-budget",
-), "FAIL: account SMS budget missing"
-# Fresh path labels must not mint a fresh tenant SMS budget for the same account.
-assert not reserve_otp_send(
+), "FAIL: tenant SMS soft counter still fail-closes multi-IP traffic"
+# Soft metrics stay keyed on accountId (path label alone must not fork counters).
+assert reserve_otp_send(
     "sess-p-relabel",
     {"is_sms": True, "is_email": False, "phone": "2128886666", "email": ""},
     client_ip="203.0.113.98",
     account_id="account-budget",
     practice="brand-new-path-label",
-), "FAIL: path practice label bypassed account SMS budget"
+), "FAIL: path practice label blocked a fresh IP after soft tenant bump"
 
 # One IP must not be able to exhaust the tenant/global shared SMS budget alone.
 _store.clear()
@@ -710,20 +729,33 @@ assert int(_cache_data.get(_otp_send_account_key("account-shared")) or 0) == acc
 assert int(_cache_data.get(_otp_send_global_sms_key()) or 0) == global_before, (
     "FAIL: denied session request burned global SMS budget"
 )
-# Refund path: shared over-cap must restore shared counters.
+# Refund path: per-IP shared over-cap must restore shared contribution + soft metrics.
 _store.clear()
 _cache_data.clear()
 pre = {"is_sms": True, "is_email": False, "phone": "2127776666", "email": ""}
-_cache_data[_otp_send_account_key("account-refund")] = MAX_OTP_SMS_PER_PRACTICE_PER_HOUR
+_cache_data[_otp_send_shared_sms_ip_key("198.51.100.9")] = (
+    MAX_OTP_SHARED_SMS_PER_IP_PER_HOUR
+)
 assert not reserve_otp_send(
     "sess-refund", pre, client_ip="198.51.100.9", account_id="account-refund"
-), "FAIL: at-cap account SMS should deny"
-assert int(_cache_data.get(_otp_send_account_key("account-refund")) or 0) == (
-    MAX_OTP_SMS_PER_PRACTICE_PER_HOUR
-), "FAIL: shared account counter not refunded after deny"
-assert int(_cache_data.get(_otp_send_global_sms_key()) or 0) == 0, (
-    "FAIL: global budget left elevated after shared deny refund"
+), "FAIL: at-cap per-IP shared SMS should deny"
+assert int(_cache_data.get(_otp_send_shared_sms_ip_key("198.51.100.9")) or 0) == (
+    MAX_OTP_SHARED_SMS_PER_IP_PER_HOUR
+), "FAIL: per-IP shared counter not refunded after deny"
+assert int(_cache_data.get(_otp_send_account_key("account-refund")) or 0) == 0, (
+    "FAIL: soft tenant counter left elevated after per-IP shared deny refund"
 )
+assert int(_cache_data.get(_otp_send_global_sms_key()) or 0) == 0, (
+    "FAIL: soft global counter left elevated after per-IP shared deny refund"
+)
+# Soft tenant watermark alone must not deny a fresh IP.
+_cache_data[_otp_send_account_key("account-refund")] = MAX_OTP_SMS_PER_PRACTICE_PER_HOUR
+assert reserve_otp_send(
+    "sess-refund-soft",
+    {"is_sms": True, "is_email": False, "phone": "2127776555", "email": ""},
+    client_ip="198.51.100.10",
+    account_id="account-refund",
+), "FAIL: soft tenant watermark still fail-closes OTP sends"
 
 src = (ROOT / "DataAccess" / "AppointmentDA.py").read_text(encoding="utf-8", errors="replace")
 send = src[src.find("def send_otp_api") : src.find("def validate_otp_api")]
@@ -822,7 +854,17 @@ assert att.find("_otp_code_failure_key") < att.find(
     "_otp_recipient_guesses_hourly_key"
 )
 assert "_decr_counter" in att
+# Tenant/global must not appear as deny comparisons in reserve_otp_send.
+fn_deny = fn[
+    fn.find("shared_denied") : fn.find("return True", fn.find("shared_denied"))
+]
+assert "MAX_OTP_SMS_PER_PRACTICE_PER_HOUR" not in fn_deny
+assert "MAX_OTP_SMS_PER_HOUR_GLOBAL" not in fn_deny
+assert "MAX_OTP_EMAIL_PER_PRACTICE_PER_HOUR" not in fn_deny
+assert "MAX_OTP_EMAIL_PER_HOUR_GLOBAL" not in fn_deny
+assert "MAX_OTP_SHARED_SMS_PER_IP_PER_HOUR" in fn_deny
 print(
     "OK: OTP uses 6-digit keyspace + caller-scoped send/guess caps + "
-    "account SMS/email budgets; no recipient-wide send DoS; release on send fail"
+    "per-IP shared caps; tenant/global are soft metrics only; "
+    "no recipient-wide send DoS; release on send fail"
 )

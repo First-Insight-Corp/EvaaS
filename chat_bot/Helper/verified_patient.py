@@ -893,12 +893,14 @@ OTP_SEND_WINDOW_SECONDS = 15 * 60
 # Caps not tied to a single contact — stop SMS-pumping via rotating destinations / reminted JWTs.
 MAX_OTP_SENDS_PER_SESSION = 5
 MAX_OTP_SENDS_PER_IP = 10
-# Tenant + global channel budgets — IP/session alone must not allow uncapped OTP.
-MAX_OTP_SMS_PER_PRACTICE_PER_HOUR = 30
+# Tenant/global channel counters are observability only — never fail-closed.
+# A handful of IPs each hitting the per-IP shared cap would otherwise exhaust
+# these fixed pools and HTTP-429 every patient of a practice (or all practices).
+MAX_OTP_SMS_PER_PRACTICE_PER_HOUR = 30  # soft metric watermark; not a deny gate
 MAX_OTP_SMS_PER_HOUR_GLOBAL = 200
 MAX_OTP_EMAIL_PER_PRACTICE_PER_HOUR = 30
 MAX_OTP_EMAIL_PER_HOUR_GLOBAL = 200
-# One source must not be able to exhaust tenant/global alone (15m IP caps reset).
+# Fail-closed per-IP contribution toward shared SMS/email (15m IP caps reset).
 MAX_OTP_SHARED_SMS_PER_IP_PER_HOUR = 6
 MAX_OTP_SHARED_EMAIL_PER_IP_PER_HOUR = 6
 OTP_SMS_BUDGET_WINDOW_SECONDS = 60 * 60
@@ -1348,7 +1350,9 @@ def otp_send_blocked(
     """
     from django.core.cache import cache
 
-    tenant = (account_id or practice or "").strip()
+    # account_id/practice retained for API compatibility; tenant/global soft
+    # counters are not deny gates (see reserve_otp_send).
+    _ = (account_id or practice or "").strip()
     if request is not None and not client_ip:
         client_ip = _client_ip_from_request(request)
     ip = _normalize_client_ip(client_ip)
@@ -1371,22 +1375,11 @@ def otp_send_blocked(
             >= MAX_OTP_SHARED_SMS_PER_IP_PER_HOUR
         ):
             return True
-        if int(cache.get(_otp_send_account_key(tenant)) or 0) >= MAX_OTP_SMS_PER_PRACTICE_PER_HOUR:
-            return True
-        if int(cache.get(_otp_send_global_sms_key()) or 0) >= MAX_OTP_SMS_PER_HOUR_GLOBAL:
-            return True
     if challenge.get("is_email"):
         if (
             int(cache.get(_otp_send_shared_email_ip_key(ip)) or 0)
             >= MAX_OTP_SHARED_EMAIL_PER_IP_PER_HOUR
         ):
-            return True
-        if (
-            int(cache.get(_otp_send_email_account_key(tenant)) or 0)
-            >= MAX_OTP_EMAIL_PER_PRACTICE_PER_HOUR
-        ):
-            return True
-        if int(cache.get(_otp_send_global_email_key()) or 0) >= MAX_OTP_EMAIL_PER_HOUR_GLOBAL:
             return True
     return False
 
@@ -1455,16 +1448,19 @@ def reserve_otp_send(
     Atomically consume one OTP-send slot before calling CB_SendOTP.
 
     Caller-scoped budgets (session / IP / recipient+IP) are consumed first.
-    Shared budgets (tenant account, global, per-IP shared contribution) are
-    bumped only after those pass; if a shared cap then rejects, those shared
-    units are refunded so a refused request cannot drain OTP for every tenant.
+    After those pass, the per-IP shared contribution cap is fail-closed so one
+    source cannot rotate fictitious recipients without bound.
+
+    Tenant/global channel counters are bumped for visibility only — they must
+    not deny. Fixed fail-closed tenant/global pools let a handful of IPs each
+    hit the per-IP shared cap and HTTP-429 every patient of that practice (or
+    the whole platform).
 
     There is no recipient-wide send counter: a guest who knows a contact must
     not be able to exhaust a budget that blocks the patient on another IP.
 
-    Per-IP hourly caps also bound how much of the shared tenant/global budgets
-    one source may consume. On CB_SendOTP failure, call release_otp_send_shared
-    so a failed delivery does not keep those shared units.
+    On CB_SendOTP failure, call release_otp_send_shared so a failed delivery
+    does not keep shared metric / per-IP contribution units.
 
     account_id must be the Welcomeform accountId resolved from bot_id — never
     the client-supplied path practice label (practice= is a deprecated alias).
@@ -1502,15 +1498,10 @@ def reserve_otp_send(
         return False
 
     # 2) Shared scopes only after the caller cleared their own limits.
-    #    Per-IP shared contribution is part of this group so one source cannot
-    #    drain tenant/global alone by rotating fictitious recipients.
+    #    Per-IP shared contribution is the only fail-closed shared gate.
+    #    Tenant/global are soft metrics — never deny on them.
     shared_keys: list[str] = []
-
-    tenant_sms = 0
-    global_sms = 0
     shared_sms_ip = 0
-    tenant_email = 0
-    global_email = 0
     shared_email_ip = 0
     if challenge.get("is_sms"):
         sms_ip_key = _otp_send_shared_sms_ip_key(ip)
@@ -1518,9 +1509,9 @@ def reserve_otp_send(
         sms_global_key = _otp_send_global_sms_key()
         shared_sms_ip = _bump_counter(sms_ip_key, OTP_SMS_BUDGET_WINDOW_SECONDS)
         shared_keys.append(sms_ip_key)
-        tenant_sms = _bump_counter(sms_account_key, OTP_SMS_BUDGET_WINDOW_SECONDS)
+        _bump_counter(sms_account_key, OTP_SMS_BUDGET_WINDOW_SECONDS)
         shared_keys.append(sms_account_key)
-        global_sms = _bump_counter(sms_global_key, OTP_SMS_BUDGET_WINDOW_SECONDS)
+        _bump_counter(sms_global_key, OTP_SMS_BUDGET_WINDOW_SECONDS)
         shared_keys.append(sms_global_key)
     if challenge.get("is_email"):
         email_ip_key = _otp_send_shared_email_ip_key(ip)
@@ -1528,33 +1519,20 @@ def reserve_otp_send(
         email_global_key = _otp_send_global_email_key()
         shared_email_ip = _bump_counter(email_ip_key, OTP_EMAIL_BUDGET_WINDOW_SECONDS)
         shared_keys.append(email_ip_key)
-        tenant_email = _bump_counter(
-            email_account_key, OTP_EMAIL_BUDGET_WINDOW_SECONDS
-        )
+        _bump_counter(email_account_key, OTP_EMAIL_BUDGET_WINDOW_SECONDS)
         shared_keys.append(email_account_key)
-        global_email = _bump_counter(email_global_key, OTP_EMAIL_BUDGET_WINDOW_SECONDS)
+        _bump_counter(email_global_key, OTP_EMAIL_BUDGET_WINDOW_SECONDS)
         shared_keys.append(email_global_key)
 
     shared_denied = (
-        (
-            challenge.get("is_sms")
-            and (
-                shared_sms_ip > MAX_OTP_SHARED_SMS_PER_IP_PER_HOUR
-                or tenant_sms > MAX_OTP_SMS_PER_PRACTICE_PER_HOUR
-                or global_sms > MAX_OTP_SMS_PER_HOUR_GLOBAL
-            )
-        )
+        (challenge.get("is_sms") and shared_sms_ip > MAX_OTP_SHARED_SMS_PER_IP_PER_HOUR)
         or (
             challenge.get("is_email")
-            and (
-                shared_email_ip > MAX_OTP_SHARED_EMAIL_PER_IP_PER_HOUR
-                or tenant_email > MAX_OTP_EMAIL_PER_PRACTICE_PER_HOUR
-                or global_email > MAX_OTP_EMAIL_PER_HOUR_GLOBAL
-            )
+            and shared_email_ip > MAX_OTP_SHARED_EMAIL_PER_IP_PER_HOUR
         )
     )
     if shared_denied:
-        # Give shared units back — a deny must not starve other tenants/users.
+        # Give shared units back — a deny must not inflate soft metrics either.
         for key in shared_keys:
             _decr_counter(key)
         return False
