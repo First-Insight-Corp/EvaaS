@@ -862,9 +862,10 @@ def reserve_otp_attempt(
     """
     Atomically consume one guess slot before calling CB_ValidateOTP.
 
-    Budgets: per-code, per (recipient, IP), and recipient-wide hourly (bounds
-    rotating-IP enumeration). Hourly recipient guess TTL is 1h — not multi-day.
-    Per-IP rolling counters are not cleared on success.
+    Caller-scoped budgets (per-code, recipient+IP) are consumed first.
+    The recipient-wide hourly guess counter is bumped only after those pass;
+    if it then rejects, that unit is refunded so a refused guess cannot lock
+    out the contact for every other caller.
     """
     del practice
     if not challenge:
@@ -880,6 +881,7 @@ def reserve_otp_attempt(
         # Stale snapshot — do not validate against a replaced/retired code.
         return False, None
 
+    # 1) Caller-controlled scopes first — never touch recipient-wide yet.
     daily_count = _bump_counter(
         _otp_recipient_ip_daily_key(live, ip),
         OTP_RECIPIENT_FAILURE_TTL_SECONDS,
@@ -887,10 +889,6 @@ def reserve_otp_attempt(
     lifetime_count = _bump_counter(
         _otp_recipient_ip_lifetime_key(live, ip),
         OTP_RECIPIENT_IP_LIFETIME_TTL_SECONDS,
-    )
-    hourly_global = _bump_counter(
-        _otp_recipient_guesses_hourly_key(live),
-        OTP_RECIPIENT_GUESSES_HOURLY_SECONDS,
     )
     code_count = _bump_counter(
         _otp_code_failure_key(session_id, live),
@@ -904,8 +902,18 @@ def reserve_otp_attempt(
         code_count > MAX_OTP_ATTEMPTS
         or daily_count > MAX_OTP_RECIPIENT_FAILURES
         or lifetime_count > MAX_OTP_RECIPIENT_FAILURES_LIFETIME
-        or hourly_global > MAX_OTP_RECIPIENT_GUESSES_HOURLY
     ):
+        clear_otp_challenge(session_id)
+        return False, None
+
+    # 2) Recipient-wide hourly only after the caller cleared their own limits.
+    hourly_key = _otp_recipient_guesses_hourly_key(live)
+    hourly_global = _bump_counter(
+        hourly_key,
+        OTP_RECIPIENT_GUESSES_HOURLY_SECONDS,
+    )
+    if hourly_global > MAX_OTP_RECIPIENT_GUESSES_HOURLY:
+        _decr_counter(hourly_key)
         clear_otp_challenge(session_id)
         return False, None
     return True, live

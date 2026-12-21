@@ -100,10 +100,12 @@ from chat_bot.Helper.verified_patient import (  # noqa: E402
     OTP_RECIPIENT_LIFETIME_TTL_SECONDS,
     _otp_attempt_keys,
     _otp_recipient_guesses_hourly_key,
+    _otp_recipient_ip_daily_key,
     _otp_recipient_ip_lifetime_key,
     _otp_send_global_sms_key,
     _otp_send_practice_key,
     _otp_send_recipient_global_key,
+    _otp_send_recipient_hourly_key,
     clear_otp_failures,
     generate_otp_code,
     get_otp_challenge,
@@ -295,6 +297,77 @@ ok, _ = reserve_otp_attempt(
 )
 assert not ok, "FAIL: recipient-hourly guess cap missing across IPs"
 
+# Denied caller-scoped guesses must not burn recipient-wide hourly budget.
+_store.clear()
+_cache_data.clear()
+sid_burn = "visitor-burn"
+email_burn = "noburn@example.com"
+remember_otp_challenge(
+    sid_burn,
+    phone="",
+    email=email_burn,
+    is_sms=False,
+    is_email=True,
+    bot_id="bot-1",
+    account_id="acct-1",
+)
+ch_burn = get_otp_challenge(sid_burn)
+assert ch_burn is not None
+# One allowed guess establishes the hourly key, then seed caller-scoped daily
+# at cap so the next reserve is refused before touching recipient-wide.
+ok, live = reserve_otp_attempt(
+    sid_burn, "practice", challenge=ch_burn, client_ip="203.0.113.40"
+)
+assert ok
+ch_burn = live or ch_burn
+hourly_key_burn = _otp_recipient_guesses_hourly_key(ch_burn)
+assert int(_cache_data.get(hourly_key_burn) or 0) == 1
+_cache_data[_otp_recipient_ip_daily_key(ch_burn, "203.0.113.40")] = (
+    MAX_OTP_RECIPIENT_FAILURES
+)
+remember_otp_challenge(
+    sid_burn,
+    phone="",
+    email=email_burn,
+    is_sms=False,
+    is_email=True,
+    bot_id="bot-1",
+    account_id="acct-1",
+)
+ch_next = get_otp_challenge(sid_burn)
+assert ch_next is not None
+ok, _ = reserve_otp_attempt(
+    sid_burn, "practice", challenge=ch_next, client_ip="203.0.113.40"
+)
+assert not ok, "FAIL: expected caller-scoped deny after seeding daily cap"
+assert int(_cache_data.get(hourly_key_burn) or 0) == 1, (
+    "FAIL: denied caller-scoped guess burned recipient-hourly budget"
+)
+# Refund path: at-cap recipient hourly must restore the counter.
+_store.clear()
+_cache_data.clear()
+sid_ref = "visitor-href"
+remember_otp_challenge(
+    sid_ref,
+    phone="",
+    email="href@example.com",
+    is_sms=False,
+    is_email=True,
+    bot_id="bot-1",
+    account_id="acct-1",
+)
+ch_ref = get_otp_challenge(sid_ref)
+assert ch_ref is not None
+href_key = _otp_recipient_guesses_hourly_key(ch_ref)
+_cache_data[href_key] = MAX_OTP_RECIPIENT_GUESSES_HOURLY
+ok, _ = reserve_otp_attempt(
+    sid_ref, "practice", challenge=ch_ref, client_ip="198.51.100.77"
+)
+assert not ok, "FAIL: at-cap recipient hourly should deny"
+assert int(_cache_data.get(href_key) or 0) == MAX_OTP_RECIPIENT_GUESSES_HOURLY, (
+    "FAIL: recipient-hourly counter not refunded after deny"
+)
+
 # clear_otp_failures keeps per-IP rolling; clears daily IP + per-code + hourly recipient.
 _store.clear()
 _cache_data.clear()
@@ -477,6 +550,9 @@ assert int(_cache_data.get(_otp_send_global_sms_key()) or 0) == global_before, (
 assert (_otp_send_recipient_global_key(shared_phone) not in _cache_data), (
     "FAIL: denied session request bumped recipient-wide send budget"
 )
+assert (_otp_send_recipient_hourly_key(shared_phone) not in _cache_data), (
+    "FAIL: denied session request bumped recipient-hourly send budget"
+)
 # Refund path: shared over-cap must restore shared counters.
 _store.clear()
 _cache_data.clear()
@@ -536,12 +612,21 @@ assert "def generate_otp_code" in code
 assert "def sms_destination_allowed" in code
 assert "otp_send_ip:" in code
 assert "clear_otp_challenge(session_id)" in code
-# Shared budgets must not be bumped before caller-scoped checks.
+# Shared / recipient-wide budgets must not be bumped before caller-scoped checks.
 fn = code[code.find("def reserve_otp_send") : code.find("def record_otp_send")]
 assert fn.find("_otp_send_session_key") < fn.find("_otp_send_recipient_global_key")
+assert fn.find("_otp_send_ip_global_key") < fn.find("_otp_send_recipient_hourly_key")
 assert fn.find("_otp_send_ip_global_key") < fn.find("_otp_send_practice_key")
 assert "_decr_counter" in fn
+att = code[code.find("def reserve_otp_attempt") : code.find("def record_otp_failure")]
+assert att.find("_otp_recipient_ip_daily_key") < att.find(
+    "_otp_recipient_guesses_hourly_key"
+)
+assert att.find("_otp_code_failure_key") < att.find(
+    "_otp_recipient_guesses_hourly_key"
+)
+assert "_decr_counter" in att
 print(
     "OK: OTP uses 6-digit keyspace + recipient send/guess caps + "
-    "SMS/email budgets; shared budgets not burned on deny"
+    "SMS/email budgets; recipient/shared budgets not burned on deny"
 )
