@@ -6415,15 +6415,13 @@
             $('#welcome_message').hide();           // To hide it (optional)
 
 
+            // Escape practice template + names — never insert raw markup into the widget.
             var esc = window.chatbotEscapeHtml || function (s) { return String(s == null ? "" : s); };
-            if (practicePersonType.toLowerCase() === 'provider') {
-              welcomeMessage = welcomeMessage.replace("<FIRST_NAME>", "Dr " + esc(jsonobj.lastName));
-              console.log('welcome_message inside if block:', welcomeMessage);
-            } else {
-              console.log('welcome_message:', welcomeMessage);
-              welcomeMessage = welcomeMessage.replace("<FIRST_NAME>", esc(jsonobj.firstName));
-              console.log('welcome_message:', welcomeMessage);
-            }
+            var nameEsc = practicePersonType.toLowerCase() === 'provider'
+              ? ("Dr " + esc(jsonobj.lastName || ""))
+              : esc(jsonobj.firstName || "");
+            welcomeMessage = esc(welcomeMessage).replace(/&lt;FIRST_NAME&gt;/g, nameEsc);
+            console.log('welcome_message:', welcomeMessage);
 
             $('#welcome_message').val(welcomeMessage).show();
 
@@ -6873,6 +6871,40 @@ Yes, but there is not guarantee if you get appointment or not.
 
       return hours + ':' + minutes + ' ' + ampm;
     }
+    function escapeHtml(str) {
+      return (window.chatbotEscapeHtml || function (s) {
+        return String(s == null ? "" : s)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;")
+          .replace(/'/g, "&#39;");
+      })(str);
+    }
+    // Avatar / colour settings are practice-admin controlled — only allow http(s)
+    // URLs and simple CSS colours before interpolating into HTML attributes.
+    function safeHttpUrl(url) {
+      var s = String(url == null ? "" : url).trim();
+      if (!/^https?:\/\//i.test(s)) return "";
+      return escapeHtml(s);
+    }
+    function safeCssColor(color, fallback) {
+      var s = String(color == null ? "" : color).trim();
+      if (/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(s)) return s;
+      if (/^rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)$/.test(s)) {
+        return s;
+      }
+      return fallback || "#fcfcfc";
+    }
+    function formatBotAnswerHtml(answer) {
+      // Escape first so LLM/admin text cannot inject tags; then allow safe <br>/<b>.
+      var text = escapeHtml(answer == null ? "" : answer);
+      var formatted = text.replace(/\n/g, "<br>");
+      formatted = formatted.replace(/#+([^<*]+)(\*\*)?/g, "<b> $1</b>:");
+      formatted = formatted.replace(/#+\s*([^:<]+):/g, "<b> $1</b>:");
+      formatted = formatted.replace(/\*\*(.*?)\*\*/g, "<b>$1</b>");
+      return formatted;
+    }
     function append_apcoming_appointments(UpcomingAppointmentList, fullname) {
       var botBackColor = chatBotMessageBackColor.value;
       console.log(UpcomingAppointmentList);
@@ -6896,19 +6928,21 @@ Yes, but there is not guarantee if you get appointment or not.
                  `;
 
       const appointmentlist = appointmentArray[0];
+      const safeFullname = escapeHtml(fullname);
 
       appointmentlist.forEach((appointment) => {
-        const reasonName = appointment.reasonName;
-        const locationName = appointment.locationName;
-        const resourceName = appointment.resourceName;
+        // Backend / practice fields — never insert raw into HTML (shared-widget XSS).
+        const reasonName = escapeHtml(appointment.reasonName);
+        const locationName = escapeHtml(appointment.locationName);
+        const resourceName = escapeHtml(appointment.resourceName);
         const appointmentDate = appointment.start; // Assuming you want the start date
-        const appointmentStatus = appointment.appointmentStatus;
-        var formattedDate = formatStartDate(appointmentDate);
-        var formattedTime = formatStartTime(appointmentDate);
+        const appointmentStatus = escapeHtml(appointment.appointmentStatus);
+        var formattedDate = escapeHtml(formatStartDate(appointmentDate));
+        var formattedTime = escapeHtml(formatStartTime(appointmentDate));
 
         appointmentHTML += `
                     <div class="mt-2 detailsCopy" id="exampleInputName1">
-                            <p style="margin: 0;">Name: <strong>${fullname}</strong></p>
+                            <p style="margin: 0;">Name: <strong>${safeFullname}</strong></p>
                             <p style="margin: 0;">Reason: <strong>${reasonName}</strong></p>
                             <p style="margin: 0;">Location: <strong>${locationName}</strong></p>
                             <p style="margin: 0;">Provider: <strong>${resourceName}</strong></p>
@@ -6968,6 +7002,7 @@ Yes, but there is not guarantee if you get appointment or not.
       </div>
 </div> `;
 
+      // Fields above are escapeHtml'd before interpolation.
       append_bot_message(appointmentHTML);
     }
 
@@ -7008,37 +7043,27 @@ Yes, but there is not guarantee if you get appointment or not.
     }
     // Function called when user stops typing and first message
     function append_bot_message(message) {
-
-      // // Get the current time
-      // var currentTime = new Date();
-      // var hours = currentTime.getHours();
-      // var minutes = currentTime.getMinutes();
-
-      // // Format hours to 12-hour format
-      // var ampm = hours >= 12 ? 'PM' : 'AM';
-      // hours = hours % 12;
-      // hours = hours ? hours : 12; // the hour '0' should be '12'
-      // minutes = minutes < 10 ? '0' + minutes : minutes; // ensure two digits for minutes
-
-      // var formattedTime = hours + ':' + minutes + ' ' + ampm; // e.g., "2:30 PM"
+      // Callers must escapeHtml() any practice/backend text before building HTML,
+      // or pass a fragment whose interpolations were already escaped.
       var formattedTime = getCurrentFormattedTime();
-      //
-      // Append first bot's response to the chat window
-
       var botBackColor = chatBotMessageBackColor.value;
+      var safeAvatar = safeHttpUrl(chatBotAvatarPath) || "https://prodaichatbotstorage.blob.core.windows.net/001-master/icons/AVATAR_NO%20BG.png";
+      var safeTime = escapeHtml(formattedTime);
+      var safeColor = safeCssColor(botBackColor, "#fcfcfc");
+      var bodyHtml = String(message == null ? "" : message);
 
       $('#kt_chat_messenger_body .scroll-y').append(`
         <div class="d-flex justify-content-start mb-1 mt-3">
           <div class="d-flex flex-row row align-items-start m-0">
             <div class="col-1 d-flex align-items-center p-0" style="max-width: 51px;height: 74px;">
-              <img src="${chatBotAvatarPath}" class="img-fluid">
+              <img src="${safeAvatar}" class="img-fluid">
             </div>
             <div class="col pt-1">
-              <div class="text-muted fs-12 mb-1">${formattedTime}</div>
-              <div class="p-3 pt-1 pb-1 rounded bg-light-info text-dark fs-16 fw-semibold text-start msg-sent"
+              <div class="text-muted fs-12 mb-1">${safeTime}</div>
+              <div class="p-3 pt-1 pb-1 rounded bg-light-info text-dark fs-16 text-start msg-sent"
                    data-kt-element="message-text"
-                   style="background-color: ${botBackColor}  !important;width: fit-content;border: 1px solid #e6e6e6;">
-                <div class="bot-message">${message}</div>
+                   style="background-color: ${safeColor}  !important;width: fit-content;border: 1px solid #e6e6e6;">
+                <div class="bot-message">${bodyHtml}</div>
               </div>
             </div>
           </div>
@@ -7052,15 +7077,18 @@ Yes, but there is not guarantee if you get appointment or not.
       var formattedTime = getCurrentFormattedTime();
       //  var sendChatColor = sendMessageColor.value;
       var chatColor = userMessageBackColor.value;
+      var safeMessage = escapeHtml(message);
+      var safeTime = escapeHtml(formattedTime);
+      var safeColor = safeCssColor(chatColor, "#1a73e8");
       $('#kt_chat_messenger_body .scroll-y').append(`
         <div class="d-flex justify-content-end mb-1 row">
           <div class="d-flex flex-column align-items-end col-11">
             <div class="d-flex align-items-center mb-2"></div>
-            <div class="text-muted fs-12 mb-1">${formattedTime}</div>
+            <div class="text-muted fs-12 mb-1">${safeTime}</div>
             <div class="p-3 pt-2 pb-2 rounded text-dark fs-16 fw-semibold text-end chat-message"
               data-kt-element="message-text"
-              style="color: #FFFFFF !important; background-color: ${chatColor};">
-              ${message}
+              style="color: #FFFFFF !important; background-color: ${safeColor};width: 9rem;">
+              ${safeMessage}
             </div>
           </div>
         </div>
@@ -7074,11 +7102,12 @@ Yes, but there is not guarantee if you get appointment or not.
       // $(loaderId).remove();
 
       if (show) {
+        var safeAvatar = safeHttpUrl(chatBotAvatarPath) || "https://prodaichatbotstorage.blob.core.windows.net/001-master/icons/AVATAR_NO%20BG.png";
         $('#kt_chat_messenger_body .scroll-y').append(` <div id="loader" class="typing-loader p-4 pt-1 pb-1 px-0" style="display: block;">
           <div class="d-flex justify-content-start mb-1 mt-6">
             <div class="d-flex flex-row row align-items-start m-0">
               <div class="col-1 d-flex align-items-center p-0" style="max-width: 51px;height: 34px;">
-                <div><img src="${chatBotAvatarPath}" id="chatBotAvatar" class="img-fluid"></div>
+                <div><img src="${safeAvatar}" id="chatBotAvatar" class="img-fluid"></div>
               </div>
               <div class="col py-0">
                 <div class="p-3 pt-1 pb-1 rounded bg-light-info text-dark fs-16 fw-semibold text-start"
@@ -7142,6 +7171,7 @@ Yes, but there is not guarantee if you get appointment or not.
         $('#chatbox').attr('readonly', true);
         $('#bot-typing').show();
         // Append user's message to the chat window
+        var safeAvatarTyping = safeHttpUrl(chatBotAvatarPath) || "https://prodaichatbotstorage.blob.core.windows.net/001-master/icons/AVATAR_NO%20BG.png";
         $('#kt_chat_messenger_body .scroll-y').append(`
 
                           <div id="loader" class="typing-loader p-4 pt-1 pb-1 px-0" style="display: none;">
@@ -7149,7 +7179,7 @@ Yes, but there is not guarantee if you get appointment or not.
                               <div class="d-flex flex-row row align-items-start m-0">
                                   <div class="col-1 d-flex align-items-center p-0" style="max-width: 51px;height: 34px;">
                                     <div class="">
-                                      <img src="${chatBotAvatarPath}" id="chatBotAvatar" class="img-fluid">
+                                      <img src="${safeAvatarTyping}" id="chatBotAvatar" class="img-fluid">
                                     </div>
                                   </div>
                                 <div class="col py-0">
@@ -7181,7 +7211,7 @@ Yes, but there is not guarantee if you get appointment or not.
     function appendSessionMessages(sessionMessagesList, welcome_message) {
       // Check if sessionMessagesList is null, empty, or invalid JSON
       if (!sessionMessagesList || sessionMessagesList.trim() === "") {
-        append_bot_message(welcome_message.toString());
+        append_bot_message(escapeHtml(welcome_message.toString()));
         return;
       }
       try {
@@ -7196,13 +7226,14 @@ Yes, but there is not guarantee if you get appointment or not.
         return;
       }
       // Iterate through the array of messages
-      var botBackColor = chatBotMessageBackColor.value;
-      var chatColor = userMessageBackColor.value;
+      var botBackColor = safeCssColor(chatBotMessageBackColor.value, "#fcfcfc");
+      var chatColor = safeCssColor(userMessageBackColor.value, "#1a73e8");
+      var safeAvatarSession = safeHttpUrl(chatBotAvatarPath) || "https://prodaichatbotstorage.blob.core.windows.net/001-master/icons/AVATAR_NO%20BG.png";
       messages.forEach(message => {
         var sentBy = message.sentBy;
-        var Msg = message.message;
+        var Msg = escapeHtml(message.message);
         var DateTime = message.createDate;
-        var formatDateTime = formatDateToString(DateTime);
+        var formatDateTime = escapeHtml(formatDateToString(DateTime));
         var sessionMessage = ``;
         if (sentBy == "USER") {
 
@@ -7223,12 +7254,12 @@ Yes, but there is not guarantee if you get appointment or not.
                 <div class="d-flex flex-row row align-items-center m-0">
                     <div class=" col-1 d-flex align-items-center p-0" style="max-width: 51px;height: 74px;">
                       <div class="">
-                        <img src="${chatBotAvatarPath}" class="img-fluid">
+                        <img src="${safeAvatarSession}" class="img-fluid">
                       </div>
                     </div>
                     <div class="col p-3 pb-1 pt-1">
                       <div class="text-muted fs-6 fs-12 mb-1 mt-2">${formatDateTime}</div>
-                    <div class="p-3 pt-1 pb-1 rounded fs-16 text-dark fw-semibold text-start bot-Message"
+                    <div class="p-3 pt-1 pb-1 rounded fs-16 text-dark text-start bot-Message"
                       data-kt-element="message-text" style="width: fit-content;border: 1px solid #e6e6e6; background-color: ${botBackColor}">` + Msg + `</div>
                     </div>
 
@@ -7453,7 +7484,7 @@ Yes, but there is not guarantee if you get appointment or not.
       var cardTitle = $('#cardTitle').val();
       var showExternalSourcesWhileResponding = $('#showExternalSourcesWhileResponding').val().toLowerCase();
       console.log(chatBotAvatarPath)
-      if (!chatBotAvatarPath || chatBotAvatarPath.trim() === "") {
+      if (!chatBotAvatarPath || chatBotAvatarPath.trim() === "" || !/^https?:\/\//i.test(String(chatBotAvatarPath).trim())) {
         chatBotAvatarPath = "https://prodaichatbotstorage.blob.core.windows.net/001-master/icons/AVATAR_NO%20BG.png";
       }
       // Update the avatar
@@ -7467,8 +7498,7 @@ Yes, but there is not guarantee if you get appointment or not.
         console.log("Is Evaa:",is_evaaM);
         if (is_evaaM === 'True'){
           if (show_welcome_message === 'true') {
-            const fullMessage = `
-         ${welcome_message.toString()}        `;
+            const fullMessage = escapeHtml(welcome_message.toString());
             append_bot_message(fullMessage);
             saveChats_Bot(fullMessage);
           }
@@ -7543,7 +7573,13 @@ Yes, but there is not guarantee if you get appointment or not.
             if (contactLink == null || contactLink.trim() === '') {
               contactLinkMsg = "No worries! Let me know how I can assist you further, If you're facing urgent medical issues, please dial 911 or visit the nearest emergency care.";
             } else {
-              contactLinkMsg = `You can find our location and contact details here: <a href="${contactLink}" target="_blank" class="contact-link">${contactLink}</a> . We're happy to help!`;
+              var safeContact = escapeHtml(contactLink);
+              var safeHref = encodeURI(String(contactLink || "").trim());
+              if (!/^https?:\/\//i.test(safeHref)) {
+                contactLinkMsg = "No worries! Let me know how I can assist you further, If you're facing urgent medical issues, please dial 911 or visit the nearest emergency care.";
+              } else {
+                contactLinkMsg = `You can find our location and contact details here: <a href="${escapeHtml(safeHref)}" target="_blank" rel="noopener noreferrer" class="contact-link">${safeContact}</a> . We're happy to help!`;
+              }
             }
             showHideBotTyping(false);
             append_bot_message(contactLinkMsg);
@@ -8182,7 +8218,7 @@ Yes, but there is not guarantee if you get appointment or not.
 
         const displayDiv = document.getElementById("selectedLocationDisplay");
         if (locationName) {
-          displayDiv.innerHTML = `You selected:<br><b>${locationName}</b><br>${address}`;
+          displayDiv.innerHTML = `You selected:<br><b>${escapeHtml(locationName)}</b><br>${escapeHtml(address)}`;
         } else {
           displayDiv.innerHTML = '';
         }
@@ -8204,7 +8240,9 @@ Yes, but there is not guarantee if you get appointment or not.
         var chat_source = $('#chat_source').val();
         var phoneNumber = document.getElementById("phone_number").val;
         // var tab_id = $('#tab_id').val();
-        var botBackColor = chatBotMessageBackColor.value;
+        var botBackColor = safeCssColor(chatBotMessageBackColor.value, "#fcfcfc");
+        var safeAvatarPath = safeHttpUrl(chatBotAvatarPath) || "https://prodaichatbotstorage.blob.core.windows.net/001-master/icons/AVATAR_NO%20BG.png";
+        var safeFormattedTime = escapeHtml(formattedTime);
         if (message.trim() !== '') {
 
           // Disable the send button and show the bot typing indicator
@@ -8212,22 +8250,15 @@ Yes, but there is not guarantee if you get appointment or not.
           $('.suggestion-btn').attr('disabled', true);
           $('#chatbox').attr('readonly', true);
           $('#bot-typing').show();
-          // Append user's message to the chat window
+          // Escape patient text / suggestion labels and admin avatar before HTML insert.
+          append_user_message(message);
           $('#kt_chat_messenger_body .scroll-y').append(`
-                 <div class="d-flex justify-content-end mb-1 row">
-      <div class="d-flex flex-column align-items-end col-11">
-        <div class="d-flex align-items-center mb-2"></div>
-        <div class="text-muted fs-12 mb-1">${formattedTime}</div> <!-- Time above message -->
-        <div class="p-3 pt-2 pb-2 rounded text-dark fs-16 fw-semibold text-end chat-message"
-          data-kt-element="message-text" style="color: #FFFFFF !important;">${message}</div>
-                    </div>
-                  </div>
                   <div id="loader" class="typing-loader p-4 pt-1 pb-1 px-0" style="display: none;">
           <div class="d-flex justify-content-start mb-1 mt-6">
             <div class="d-flex flex-row row align-items-start m-0">
                 <div class="col-1 d-flex align-items-center p-0" style="max-width: 51px;height: 34px;">
                   <div class="">
-                    <img src="${chatBotAvatarPath}" id="chatBotAvatar" class="img-fluid">
+                    <img src="${safeAvatarPath}" id="chatBotAvatar" class="img-fluid">
                   </div>
                 </div>
               <div class="col py-0">
@@ -8243,8 +8274,9 @@ Yes, but there is not guarantee if you get appointment or not.
         </div>
                 `);
 
+          var safeChatColor = safeCssColor(chatColor, "#1a73e8");
           document.querySelectorAll(".chat-message").forEach(function (element) {
-            element.style.backgroundColor = chatColor;
+            element.style.backgroundColor = safeChatColor;
           });
           setTimeout(() => {
             let chatBody = $('#kt_chat_messenger_body .scroll-y');
@@ -8320,26 +8352,8 @@ Yes, but there is not guarantee if you get appointment or not.
                 //responseMessage = 'Please fill the form below'
                 responseMessage = responseObject.answer; //for rag response
 
-                // Append bot's response to the chat window
-                $('#kt_chat_messenger_body .scroll-y').append(`
-
-                  <div class="d-flex justify-content-start mb-1 mt-3">
-                    <div class="d-flex flex-row row align-items-center m-0">
-                      <div class="col-1 d-flex align-items-center p-0" style="max-width: 51px;height: 74px;">
-                  <div class="">
-                    <img src="${chatBotAvatarPath}" class="img-fluid">
-                  </div>
-                </div>
-                       <div class="col py-0">
-                          <div class="text-muted fs-12 mb-1">${formattedTime}
-                          </div> <!-- Time above message -->
-                      <div class="p-3 pt-1 pb-1 rounded bg-light-info text-dark fs-16 fw-semibold text-start msg-sent"
-                            data-kt-element="message-text" style="background-color: ${botBackColor}  !important;width: fit-content;border: 1px solid #e6e6e6;">${responseMessage}
-                          </div>
-                        </div>
-                    </div>
-                  </div>
-                `);
+                // Append bot's response to the chat window (escape answer + admin appearance).
+                append_bot_message(escapeHtml(responseMessage == null ? "" : String(responseMessage)));
 
                 // responseMessage = responseObject.msg; //for calender control
 
@@ -8376,11 +8390,11 @@ Yes, but there is not guarantee if you get appointment or not.
                     <div class="d-flex flex-row row align-items-start m-0">
                        <div class="col-1 d-flex align-items-center p-0" style="max-width: 51px;height: 74px;">
                   <div class="">
-                    <img src="${chatBotAvatarPath}" class="img-fluid">
+                    <img src="${safeAvatarPath}" class="img-fluid">
                   </div>
                 </div>
                 <div class="col">
-                  <div class="text-muted fs-12 mb-1">${formattedTime}</div> <!-- Time above message -->
+                  <div class="text-muted fs-12 mb-1">${safeFormattedTime}</div> <!-- Time above message -->
                       <div class="p-3 pt-1 pb-1 rounded bg-light-info text-dark fs-16 fw-semibold text-start msg-sent"
                         data-kt-element="message-text" style="background-color: ${botBackColor}  !important;width: fit-content;border: 1px solid #e6e6e6;">
                         <div class="d-flex justify-content-start mb-1">
@@ -8594,18 +8608,8 @@ Yes, but there is not guarantee if you get appointment or not.
                 $('#loader').remove();
                 let parsedResponse = JSON.parse(response.response);
 
-                // Extract the answer field
-                let answerText = parsedResponse.answer;
-
-                // Replace newline characters (if any) with <br>
-                let formattedAnswer = answerText.replace(/\n/g, '<br>');
-
-                // Display in console or inject into the DOM
-                console.log(formattedAnswer);
-                // let transformedText = formattedString.replace(/#+(.*?)\*\*/g, '<b> $1</b>:');
-                let transformedText = formattedAnswer.replace(/#+([^**]+)(\*\*)?/g, '<b> $1</b>:');
-                transformedText = formattedAnswer.replace(/#+\s*([^:]+):/g, '<b> $1</b>:');
-                transformedText = transformedText.replace(/\*\*(.*?)\*\*/g, '<b>$1</b>');
+                // Escape answer before any HTML transforms (admin/LLM text is untrusted).
+                let transformedText = formatBotAnswerHtml(parsedResponse.answer);
                 console.log(transformedText);
 
                 feedback_initiated = 0;
@@ -8616,12 +8620,12 @@ Yes, but there is not guarantee if you get appointment or not.
                     <div class="d-flex flex-row row align-items-start m-0">
                        <div class="col-1 d-flex align-items-center p-0" style="max-width: 51px;height: 74px;">
                   <div class="">
-                    <img src="${chatBotAvatarPath}" class="img-fluid">
+                    <img src="${safeAvatarPath}" class="img-fluid">
                   </div>
                 </div>
                 <div class="col pt-1">
-                  <div class="text-muted fs-12 mb-1">${formattedTime}</div> <!-- Time above message -->
-                      <div class="p-3 pt-1 pb-1 rounded bg-light-info text-dark fs-16 fw-semibold text-start msg-sent"
+                  <div class="text-muted fs-12 mb-1">${safeFormattedTime}</div> <!-- Time above message -->
+                      <div class="p-3 pt-1 pb-1 rounded bg-light-info text-dark fs-16 text-start msg-sent"
                         data-kt-element="message-text" style="background-color: ${botBackColor}  !important;width: fit-content;border: 1px solid #e6e6e6;">${transformedText}
                         </div>
                         <div class="p-3 pt-1 pb-1 rounded bg-light-info text-dark fs-16 fw-semibold text-start msg-sent mt-4" data-kt-element="message-text" style="background-color: ${botBackColor}  !important;width: fit-content;border: 1px solid #e6e6e6;">
@@ -8681,17 +8685,19 @@ Yes, but there is not guarantee if you get appointment or not.
                 });
 
                 let html = marked.parse(response.response);
-                const formattedTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+                const markedTime = escapeHtml(
+                  new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+                );
 
                 $('#kt_chat_messenger_body .scroll-y').append(`
     <div class="d-flex justify-content-start mb-1 mt-3">
       <div class="d-flex flex-row row align-items-start m-0">
         <div class="col-1 d-flex align-items-center p-0" style="max-width: 51px;height: 74px;">
-          <img src="${chatBotAvatarPath}" class="img-fluid">
+          <img src="${safeAvatarPath}" class="img-fluid">
         </div>
         <div class="col pt-1">
-          <div class="text-muted fs-12 mb-1">${formattedTime}</div>
-          <div class="p-3 pt-1 pb-1 rounded bg-light-info text-dark fs-16 fw-semibold text-start msg-sent"
+          <div class="text-muted fs-12 mb-1">${markedTime}</div>
+          <div class="p-3 pt-1 pb-1 rounded bg-light-info text-dark fs-16 text-start msg-sent"
                data-kt-element="message-text"
                style="background-color: ${botBackColor}  !important;width: fit-content;border: 1px solid #e6e6e6;">
             <div class="bot-message">${html}</div>
@@ -9228,10 +9234,7 @@ Yes, but there is not guarantee if you get appointment or not.
 
           const locations = locationResponse.response || [];
 
-          let transformedText = formattedAnswer
-            .replace(/#+([^**]+)(\*\*)?/g, '<b> $1</b>:')
-            .replace(/#+\s*([^:]+):/g, '<b> $1</b>:')
-            .replace(/\*\*(.*?)\*\*/g, '<b>$1</b>');
+          let transformedText = formatBotAnswerHtml(formattedAnswer);
 
           feedback_initiated = 0;
 
@@ -9240,7 +9243,7 @@ Yes, but there is not guarantee if you get appointment or not.
             $('#loader').remove();
             this.selectedLocationName = locations[0].locationName;
             $('#locationNameForSaveChat').val(this.selectedLocationName);
-            const botmsg = `We’ve identified your nearest available location as <b>${this.selectedLocationName}</b>. Please fill out the form below so our staff can assist you shortly.`;
+            const botmsg = `We’ve identified your nearest available location as <b>${escapeHtml(this.selectedLocationName)}</b>. Please fill out the form below so our staff can assist you shortly.`;
             append_bot_message(botmsg);
             saveChats_Bot(botmsg);
             setTimeout(() => {
@@ -9265,40 +9268,46 @@ Yes, but there is not guarantee if you get appointment or not.
 
           const uniqueSuffix = Date.now();
 
+          var safeAvatarHandoff = safeHttpUrl(chatBotAvatarPath) || "https://prodaichatbotstorage.blob.core.windows.net/001-master/icons/AVATAR_NO%20BG.png";
+          var safeBotColorHandoff = safeCssColor(botBackColor, "#fcfcfc");
+          var safeTimeHandoff = escapeHtml(formattedTime);
           let html = `
                 <div class="d-flex justify-content-start mb-1 mt-3">
                   <div class="d-flex flex-row row align-items-start m-0">
                     <div class="col-1 d-flex align-items-center p-0" style="max-width: 51px;height: 74px;">
-                      <div class=""><img src="${chatBotAvatarPath}" class="img-fluid"></div>
+                      <div class=""><img src="${safeAvatarHandoff}" class="img-fluid"></div>
                     </div>
                     <div class="col pt-1">
-                      <div class="text-muted fs-12 mb-1">${formattedTime}</div>
-                      <div class="p-3 pt-1 pb-1 rounded bg-light-info text-dark fs-16 fw-semibold text-start msg-sent"
-                        data-kt-element="message-text" style="background-color: ${botBackColor} !important;width: fit-content;border: 1px solid #e6e6e6;">
+                      <div class="text-muted fs-12 mb-1">${safeTimeHandoff}</div>
+                      <div class="p-3 pt-1 pb-1 rounded bg-light-info text-dark fs-16 text-start msg-sent"
+                        data-kt-element="message-text" style="background-color: ${safeBotColorHandoff} !important;width: fit-content;border: 1px solid #e6e6e6;">
                         ${transformedText}
                       </div>`;
 
           if (locations.length > 1) {
             html += `
      <div class="p-3 pt-1 pb-1 rounded bg-light-info text-dark fs-16 fw-semibold text-start msg-sent mt-4"
-       style="background-color: ${botBackColor} !important;width: fit-content;border: 1px solid #e6e6e6;">
+       style="background-color: ${safeBotColorHandoff} !important;width: fit-content;border: 1px solid #e6e6e6;">
        <p>Select Location from where you want to talk</p>
        <div class="d-flex mt-2">
          <select class="form-select handOff-disable" id="locationSelect-${uniqueSuffix}" style="font-size: 1.2rem; max-width: 100%; width: 100%; text-overflow: ellipsis; overflow: hidden; white-space: nowrap;">
            <option value="" selected>Select Location</option>`;
 
             locations.forEach((loc) => {
-              let fullText = `• ${loc.locationName}`;
-              if (loc.locationAddress && loc.city) {
-                fullText += ` - ${loc.locationAddress}, ${loc.city}`;
-              } else if (loc.locationAddress) {
-                fullText += ` - ${loc.locationAddress}`;
-              } else if (loc.city) {
-                fullText += ` - ${loc.city}`;
+              const locName = escapeHtml(loc.locationName || "");
+              const locAddr = escapeHtml(loc.locationAddress || "");
+              const locCity = escapeHtml(loc.city || "");
+              let fullText = `• ${locName}`;
+              if (locAddr && locCity) {
+                fullText += ` - ${locAddr}, ${locCity}`;
+              } else if (locAddr) {
+                fullText += ` - ${locAddr}`;
+              } else if (locCity) {
+                fullText += ` - ${locCity}`;
               }
               const truncated = fullText.length > 50 ? fullText.slice(0, 47) + '...' : fullText;
 
-              html += `<option value="${loc.locationName}" title="${fullText}" data-address="${loc.locationAddress || ''}" data-city="${loc.city || ''}">
+              html += `<option value="${locName}" title="${fullText}" data-address="${locAddr}" data-city="${locCity}">
          ${truncated}
        </option>`;
             });
@@ -9371,11 +9380,14 @@ Yes, but there is not guarantee if you get appointment or not.
           const city = $(this).data('city');
 
           $(`#locationDropdown-${uniqueSuffix} button`).text($(this).text());
+          const safeName = escapeHtml(name);
+          const safeAddress = escapeHtml(address);
+          const safeCity = escapeHtml(city);
           displayDiv.innerHTML = `
             <div>
-              <div>• ${name}</div>
-              ${address ? `<div style="padding-left: 1rem;">- ${address}${city ? ',' : ''}</div>` : ''}
-              ${city ? `<div style="padding-left: 1rem;">${city}</div>` : ''}
+              <div>• ${safeName}</div>
+              ${safeAddress ? `<div style="padding-left: 1rem;">- ${safeAddress}${safeCity ? ',' : ''}</div>` : ''}
+              ${safeCity ? `<div style="padding-left: 1rem;">${safeCity}</div>` : ''}
             </div>
           `;
           $('#locationNameForSaveChat').val(name);
@@ -9390,7 +9402,7 @@ Yes, but there is not guarantee if you get appointment or not.
               validationMsgDiv.textContent = "";
               saveChats_User(selectedName);
               append_user_message(selectedName);
-              const msg = `Thanks! Moving ahead with ${selectedName}. Kindly fill out the form below so we can connect with you`;
+              const msg = `Thanks! Moving ahead with ${escapeHtml(selectedName)}. Kindly fill out the form below so we can connect with you`;
               $('.handOff-disable').prop('disabled', true);
               append_bot_message(msg);
               saveChats_Bot(msg);
@@ -11887,6 +11899,15 @@ Yes, but there is not guarantee if you get appointment or not.
         </div>
       </div>
 `;
+                    // Practice/PM strings — escape before append_bot_message (no auto-encode).
+                    var safeBookAction = escapeHtml(bookOrReschedule);
+                    var safeBookFirst = escapeHtml(this.firstName);
+                    var safeBookLast = escapeHtml(this.lastName);
+                    var safeBookLoc = escapeHtml(this.selectedLocationName);
+                    var safeBookProv = escapeHtml(this.selectedProviderName);
+                    var safeBookReason = escapeHtml(this.selectedReasonName);
+                    var safeBookDate = escapeHtml(formattedDate);
+                    var safeBookTime = escapeHtml(this.selectedTimeSlotText);
                     var message1 = `  <div class="d-flex justify-content-start mb-1">
                                   <div class="d-flex flex-row row align-items-start m-0">
                                       <div class="col py-0 p-0 pt-4">
@@ -11900,14 +11921,14 @@ Yes, but there is not guarantee if you get appointment or not.
                                                   <div class="material-symbols-outlined copyBtn col-6 d-flex justify-content-end py-0" id="toastbtn" onclick="copyEmbedScript()">
                                                     copy_all
                                                   </div>
-                                                </div> <br> Your appointment has been ${bookOrReschedule}</div>
+                                                </div> <br> Your appointment has been ${safeBookAction}</div>
                                               <div class="mt-2 detailsCopy" id="exampleInputName1">
-                                                  <p style="margin: 0;">Name:<strong> ${this.firstName} ${this.lastName}</strong></p>
-                                                  <p style="margin: 0;">Location:<strong> ${this.selectedLocationName}</strong></p>
-                                                  <p style="margin: 0;">Provider:<strong> ${this.selectedProviderName}</strong></p>
-                                                  <p style="margin: 0;">Reason:<strong> ${this.selectedReasonName}</strong></p>
-                                                  <p style="margin: 0;">Date:<strong> ${formattedDate}</strong></p>
-                                                  <p style="margin: 0;">Time:<strong> ${this.selectedTimeSlotText}</strong></p>
+                                                  <p style="margin: 0;">Name:<strong> ${safeBookFirst} ${safeBookLast}</strong></p>
+                                                  <p style="margin: 0;">Location:<strong> ${safeBookLoc}</strong></p>
+                                                  <p style="margin: 0;">Provider:<strong> ${safeBookProv}</strong></p>
+                                                  <p style="margin: 0;">Reason:<strong> ${safeBookReason}</strong></p>
+                                                  <p style="margin: 0;">Date:<strong> ${safeBookDate}</strong></p>
+                                                  <p style="margin: 0;">Time:<strong> ${safeBookTime}</strong></p>
                                               </div>
 
                                           </div>
@@ -11920,7 +11941,7 @@ Yes, but there is not guarantee if you get appointment or not.
                   }
                   else {
                     //If appt not booked successfully then show the message comes as it is to UI
-                    var message = response.data.response;
+                    var message = escapeHtml(response.data.response);
                     append_bot_message(message);
                   }
 
@@ -12727,7 +12748,7 @@ Yes, but there is not guarantee if you get appointment or not.
           }
         },
         async closedopticalNoDataPresent(msg) {
-          append_bot_message(msg);
+          append_bot_message(escapeHtml(msg));
           saveChats_Bot(msg);
           //commented this seems it was showing warning popup
           //this.close();
@@ -12737,16 +12758,29 @@ Yes, but there is not guarantee if you get appointment or not.
         async showoOpticalDataonUI(first_name, last_name, orderNumber, orderStatus, createDate, orderDate, eta, type, labNameConsolidated, statusMessage
           , contactOD, contactOS, frameBrandManufacturer, frameModelNumber, frameColor, spectacleLensPurpose, orderReceivedDate
         ) {
+          // Escape PM/optical backend strings before any HTML card interpolation.
+          first_name = escapeHtml(first_name);
+          last_name = escapeHtml(last_name);
+          orderNumber = escapeHtml(orderNumber);
+          orderStatus = escapeHtml(orderStatus);
+          type = escapeHtml(type);
+          contactOD = escapeHtml(contactOD);
+          contactOS = escapeHtml(contactOS);
+          frameBrandManufacturer = escapeHtml(frameBrandManufacturer);
+          frameModelNumber = escapeHtml(frameModelNumber);
+          frameColor = escapeHtml(frameColor);
+          spectacleLensPurpose = escapeHtml(spectacleLensPurpose);
+          statusMessage = escapeHtml(statusMessage);
 
-          var DateOfArrival = this.formatDateToString(eta);
-          var botBackColor = chatBotMessageBackColor.value;
+          var DateOfArrival = escapeHtml(this.formatDateToString(eta));
+          var botBackColor = safeCssColor(chatBotMessageBackColor.value, "#fcfcfc");
           var formattedOrderDate = null;
           var formattedOrderReceivedDate = null;
           if (orderDate) {
-            formattedOrderDate = this.formatDateToString(orderDate);
+            formattedOrderDate = escapeHtml(this.formatDateToString(orderDate));
           }
           if (orderReceivedDate) {
-            formattedOrderReceivedDate = this.formatDateToString(orderReceivedDate);
+            formattedOrderReceivedDate = escapeHtml(this.formatDateToString(orderReceivedDate));
           }
           console.log(DateOfArrival);
           // Conditional rendering for statusMessage
@@ -13234,11 +13268,11 @@ Yes, but there is not guarantee if you get appointment or not.
                 let allSlots = [...morningSlots, ...afternoonSlots, ...eveningSlots];
 
                 // Format the selected date
-                const formattedDate = new Date(this.selectedDate).toLocaleDateString('en-US', {
+                const formattedDate = escapeHtml(new Date(this.selectedDate).toLocaleDateString('en-US', {
                   year: 'numeric',
                   month: 'long',
                   day: 'numeric'
-                });
+                }));
 
                 // Validate the response data
                 if (!Array.isArray(allSlots) || allSlots.length === 0 || (allSlots[0] && !allSlots[0].slotDuration)) {
@@ -13260,8 +13294,8 @@ Yes, but there is not guarantee if you get appointment or not.
                   return;
                 }
 
-                // Extract and display the slot duration
-                const slot_duration = allSlots[0]?.slotDuration || 'N/A';
+                // Extract and display the slot duration (escape PM-sourced duration text).
+                const slot_duration = escapeHtml(allSlots[0]?.slotDuration || 'N/A');
                 document.getElementById("slotDuration_header").innerHTML = `
                     ${formattedDate} | <span class="material-symbols-outlined mr-1 ml-1">schedule</span>
                     ${slot_duration}`;
@@ -13948,14 +13982,14 @@ Yes, but there is not guarantee if you get appointment or not.
               detailsDiv.classList.add('details');
 
               const reasonAndResource = document.createElement('h6');
-              reasonAndResource.innerHTML = `${appointment.reasonName} | ${appointment.resourceName}`;
+              reasonAndResource.textContent = `${appointment.reasonName || ''} | ${appointment.resourceName || ''}`;
 
               var appDate = this.formatApptDate(appointment.start);
               var appTime = this.formatApptTime(appointment.start);
               const startTime = document.createElement('p');
-              startTime.innerHTML = `${appDate} @ ${appTime}`;
+              startTime.textContent = `${appDate} @ ${appTime}`;
               const appointmentStatus = document.createElement('p');
-              appointmentStatus.innerHTML = `${appointment.appointmentStatus}`;
+              appointmentStatus.textContent = `${appointment.appointmentStatus || ''}`;
               appointmentStatus.classList.add('bottom-right-field');
               // Append the reason and start time to the details div
               detailsDiv.appendChild(reasonAndResource);
@@ -14533,15 +14567,15 @@ Yes, but there is not guarantee if you get appointment or not.
               detailsDiv.classList.add('details');
 
               const reasonAndResource = document.createElement('h6');
-              reasonAndResource.innerHTML = `${appointment.reasonName} | ${appointment.resourceName}`;
+              reasonAndResource.textContent = `${appointment.reasonName || ''} | ${appointment.resourceName || ''}`;
 
               var appDate = this.formatApptDate(appointment.start);
               var appTime = this.formatApptTime(appointment.start);
               const startTime = document.createElement('p');
-              startTime.innerHTML = `${appDate} @ ${appTime}`;
+              startTime.textContent = `${appDate} @ ${appTime}`;
 
               const appointmentStatus = document.createElement('p');
-              appointmentStatus.innerHTML = `${appointment.appointmentStatus}`;
+              appointmentStatus.textContent = `${appointment.appointmentStatus || ''}`;
               appointmentStatus.classList.add('bottom-right-field');
 
 
@@ -14692,9 +14726,14 @@ Yes, but there is not guarantee if you get appointment or not.
             // append_bot_message(message);
             {
 
-              const Date1 = this.formatApptDate(this.selectedAppointmentDateTimeCnl);
-              const apptTime = this.formatApptTime(this.selectedAppointmentDateTimeCnl);
+              const Date1 = escapeHtml(this.formatApptDate(this.selectedAppointmentDateTimeCnl));
+              const apptTime = escapeHtml(this.formatApptTime(this.selectedAppointmentDateTimeCnl));
               var botBackColor = chatBotMessageBackColor.value;
+              var safeConfFirst = escapeHtml(this.firstName);
+              var safeConfLast = escapeHtml(this.lastName);
+              var safeConfLoc = escapeHtml(this.selectedAppointmentLocationCnl);
+              var safeConfProv = escapeHtml(this.selectedAppointmentProviderCnl);
+              var safeConfReason = escapeHtml(this.selectedAppointmentReasonCnl);
               var message1 = `   <div class="d-flex justify-content-start mb-1">
                                         <div class="d-flex flex-row row align-items-start m-0">
                                           <div class="col py-0 p-0 pt-4">
@@ -14712,10 +14751,10 @@ Yes, but there is not guarantee if you get appointment or not.
                                                   <br> Your appointment has been Confirmed.
                                                 </div>
                                                 <div class="mt-2 detailsCopy" id="copyContentIdCancel">
-                                                  <p style="margin: 0;">Name:<strong>${this.firstName} ${this.lastName}</strong></p>
-                                                  <p style="margin: 0;">Location:<strong> ${this.selectedAppointmentLocationCnl}</strong></p>
-                                                  <p style="margin: 0;">Provider:<strong> ${this.selectedAppointmentProviderCnl}</strong></p>
-                                                  <p style="margin: 0;">Reason:<strong> ${this.selectedAppointmentReasonCnl}</strong></p>
+                                                  <p style="margin: 0;">Name:<strong>${safeConfFirst} ${safeConfLast}</strong></p>
+                                                  <p style="margin: 0;">Location:<strong> ${safeConfLoc}</strong></p>
+                                                  <p style="margin: 0;">Provider:<strong> ${safeConfProv}</strong></p>
+                                                  <p style="margin: 0;">Reason:<strong> ${safeConfReason}</strong></p>
                                                   <p style="margin: 0;">Date:<strong> ${Date1}</strong></p>
                                                   <p style="margin: 0;">Time:<strong> ${apptTime}</strong></p>
                                                 </div>
@@ -14804,9 +14843,14 @@ Yes, but there is not guarantee if you get appointment or not.
 
             if (feedback_initiated == 1) {
 
-              const Date1 = this.formatApptDate(this.selectedAppointmentDateTimeCnl);
-              const apptTime = this.formatApptTime(this.selectedAppointmentDateTimeCnl);
+              const Date1 = escapeHtml(this.formatApptDate(this.selectedAppointmentDateTimeCnl));
+              const apptTime = escapeHtml(this.formatApptTime(this.selectedAppointmentDateTimeCnl));
               var botBackColor = chatBotMessageBackColor.value;
+              var safeCnlFirst = escapeHtml(this.firstName);
+              var safeCnlLast = escapeHtml(this.lastName);
+              var safeCnlLoc = escapeHtml(this.selectedAppointmentLocationCnl);
+              var safeCnlProv = escapeHtml(this.selectedAppointmentProviderCnl);
+              var safeCnlReason = escapeHtml(this.selectedAppointmentReasonCnl);
               var message1 = `   <div class="d-flex justify-content-start mb-1">
                                         <div class="d-flex flex-row row align-items-start m-0">
                                           <div class="col py-0 p-0 pt-4">
@@ -14825,10 +14869,10 @@ Yes, but there is not guarantee if you get appointment or not.
                                               </div>
                                             </div>
                                             <div class="mt-2 detailsCopy" id="copyContentIdCancel">
-                                                  <p style="margin: 0;">Name:<strong> ${this.firstName} ${this.lastName}</strong></p>
-                                                  <p style="margin: 0;">Location:<strong> ${this.selectedAppointmentLocationCnl}</strong></p>
-                                                  <p style="margin: 0;">Provider:<strong> ${this.selectedAppointmentProviderCnl}</strong></p>
-                                                  <p style="margin: 0;">Reason:<strong> ${this.selectedAppointmentReasonCnl}</strong></p>
+                                                  <p style="margin: 0;">Name:<strong> ${safeCnlFirst} ${safeCnlLast}</strong></p>
+                                                  <p style="margin: 0;">Location:<strong> ${safeCnlLoc}</strong></p>
+                                                  <p style="margin: 0;">Provider:<strong> ${safeCnlProv}</strong></p>
+                                                  <p style="margin: 0;">Reason:<strong> ${safeCnlReason}</strong></p>
                                                   <p style="margin: 0;">Date:<strong> ${Date1}</strong></p>
                                                   <p style="margin: 0;">Time:<strong> ${apptTime}</strong></p>
                                             </div>
