@@ -21,6 +21,11 @@ PHI_OWNER_IDENTITY_KEY = "phi_owner_identity_id"
 # Mere presence of a live OTP for this bot is not enough — a new OTP cycle on the
 # same guest JWT clears local PHI but leaves the backend transcript restorable.
 BACKEND_TRANSCRIPT_OWNER_KEY = "backend_transcript_owner_identity_id"
+# Once set, homeSessionApi must never restore sessionMessagesList for this
+# visitor_id. MaximEyes keys the transcript by the long-lived guest JWT, so a
+# later OTP identity that CB_SaveChat's would otherwise overwrite OWNER and
+# unlock every earlier patient's messages.
+BACKEND_TRANSCRIPT_CONTAMINATED_KEY = "backend_transcript_restore_blocked"
 OTP_SUCCESS = "One-Time Password (OTP) validated successfully."
 # Absolute max age for OTP ownership on a guest JWT (shared kiosk / family PC).
 # Independent of Redis hash TTL — other session writes must not extend OTP life.
@@ -122,12 +127,56 @@ def bot_id_from_path(path: str) -> str:
     return parts[-1] if parts else ""
 
 
+def invalidate_backend_transcript_restore(session_id: Optional[str]) -> None:
+    """
+    Permanently refuse MaximEyes sessionMessagesList restore for this visitor_id.
+
+    The backend transcript is keyed by the guest JWT, not by OTP identity_id.
+    After an OTP remint / expiry / end-chat, a later saver must not overwrite the
+    ownership stamp and unlock prior patients' messages.
+    """
+    if not session_id or is_page_bootstrap_session(session_id):
+        return
+    try:
+        redis_set(session_id, BACKEND_TRANSCRIPT_CONTAMINATED_KEY, "1")
+    except Exception:
+        pass
+    try:
+        redis_delete(session_id, BACKEND_TRANSCRIPT_OWNER_KEY)
+    except Exception:
+        pass
+
+
+def _backend_transcript_restore_blocked(session_id: Optional[str]) -> bool:
+    if not session_id:
+        return True
+    flag = redis_get(session_id, BACKEND_TRANSCRIPT_CONTAMINATED_KEY)
+    return flag not in (None, "", 0, "0", False)
+
+
+def _visitor_had_otp_or_transcript_state(session_id: str) -> bool:
+    """True if this guest JWT already carried OTP / transcript ownership."""
+    for key in (
+        VERIFIED_IDENTITY_KEY,
+        PHI_OWNER_IDENTITY_KEY,
+        BACKEND_TRANSCRIPT_OWNER_KEY,
+        BACKEND_TRANSCRIPT_CONTAMINATED_KEY,
+    ):
+        val = redis_get(session_id, key)
+        if val not in (None, "", 0, "0", False):
+            return True
+    return False
+
+
 def clear_visitor_phi_state(session_id: Optional[str]) -> None:
     """
     Drop PHI keyed only by the long-lived guest visitor_id.
 
     Chat history / profile rows outlive OTP unless scrubbed here — shared browsers
     would otherwise show the previous patient's demographics and appointments.
+
+    Does not clear BACKEND_TRANSCRIPT_CONTAMINATED_KEY — that flag must survive
+    OTP remints so a later saver cannot re-stamp restore rights.
     """
     if not session_id or is_page_bootstrap_session(session_id):
         return
@@ -164,6 +213,10 @@ def clear_verified_identity(session_id: Optional[str]) -> None:
     """End OTP ownership for this visitor (reset / end-chat / expiry)."""
     if not session_id or is_page_bootstrap_session(session_id):
         return
+    # Backend transcript may still hold this visitor's messages under the guest
+    # JWT — block restore before scrubbing so the next OTP cannot re-stamp.
+    if _visitor_had_otp_or_transcript_state(session_id):
+        invalidate_backend_transcript_restore(session_id)
     redis_delete(session_id, VERIFIED_IDENTITY_KEY)
     clear_otp_challenge(session_id)
     # PHI must not survive the OTP identity that authorized it.
@@ -185,6 +238,7 @@ def ensure_visitor_phi_scope(session_id: Optional[str]) -> None:
             redis_set(session_id, PHI_OWNER_IDENTITY_KEY, str(identity["identity_id"]))
         return
     if not identity or str(identity.get("identity_id") or "") != str(owner):
+        invalidate_backend_transcript_restore(session_id)
         clear_visitor_phi_state(session_id)
 
 
@@ -194,10 +248,12 @@ def mark_backend_transcript_owner(
     """
     Record that the current OTP identity authored backend chat for this visitor.
 
-    Called after a successful CB_SaveChat so homeSessionApi can refuse restore
-    when a later OTP identity on the same guest JWT would otherwise re-read it.
+    No-op once restore is blocked for this visitor_id — the last saver must not
+    inherit a MaximEyes transcript that still contains prior patients' messages.
     """
     if not session_id or is_page_bootstrap_session(session_id):
+        return
+    if _backend_transcript_restore_blocked(session_id):
         return
     identity = get_verified_identity(session_id)
     if not identity or not identity.get("identity_id"):
@@ -205,6 +261,12 @@ def mark_backend_transcript_owner(
     if bot_id is not None and str(bot_id):
         if str(identity.get("bot_id") or "") != str(bot_id):
             return
+    # Only the first continuous OTP author may hold the stamp; never overwrite
+    # with a different identity_id (defense in depth vs remint races).
+    existing = redis_get(session_id, BACKEND_TRANSCRIPT_OWNER_KEY)
+    if existing not in (None, "") and str(existing) != str(identity["identity_id"]):
+        invalidate_backend_transcript_restore(session_id)
+        return
     redis_set(
         session_id,
         BACKEND_TRANSCRIPT_OWNER_KEY,
@@ -219,9 +281,12 @@ def identity_owns_backend_transcript(
 ) -> bool:
     """
     True only when this live OTP identity both matches the bot and previously
-    saved the backend transcript (stamp set by mark_backend_transcript_owner).
+    saved the backend transcript, and no later OTP cycle contaminated the
+    visitor-keyed MaximEyes transcript.
     """
     if not session_id or not identity:
+        return False
+    if _backend_transcript_restore_blocked(session_id):
         return False
     if str(identity.get("bot_id") or "") != str(bot_id):
         return False
@@ -378,7 +443,10 @@ def store_otp_verified_identity(
         raise ValueError("OTP challenge is bound to a different bot")
     if str(challenge.get("account_id") or "") != str(account_id):
         raise ValueError("OTP challenge is bound to a different account")
-    # New OTP cycle on the same guest JWT — drop any prior patient's PHI first.
+    # New OTP cycle on the same guest JWT — drop prior PHI and permanently
+    # block MaximEyes transcript restore (visitor_id still holds old messages).
+    if _visitor_had_otp_or_transcript_state(session_id):
+        invalidate_backend_transcript_restore(session_id)
     clear_visitor_phi_state(session_id)
     identity_id = str(uuid.uuid4())
     redis_set(

@@ -1989,9 +1989,10 @@ def homeSessionApi(request):
                 identity_owns_backend_transcript,
             )
 
-            # Backend-restored transcripts are PHI. A live OTP for this bot is not
-            # enough — require the same identity_id that previously CB_SaveChat'd
-            # under this guest JWT (new OTP cycles clear that stamp).
+            # Backend-restored transcripts are PHI. Require the continuous OTP
+            # identity that first CB_SaveChat'd this visitor — a later saver on
+            # the same guest JWT must not unlock prior patients' messages by
+            # overwriting the ownership stamp after OTP remint.
             ensure_visitor_phi_scope(session_id)
             identity = get_verified_identity(session_id)
             otp_owns_transcript = identity_owns_backend_transcript(

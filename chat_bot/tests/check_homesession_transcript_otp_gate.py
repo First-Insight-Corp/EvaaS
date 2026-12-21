@@ -161,27 +161,78 @@ assert vp.identity_owns_backend_transcript(sid, patient_a, bot), (
     "FAIL: author should own their stamped transcript"
 )
 
-# New OTP cycle (patient B) clears local PHI + transcript stamp.
+# New OTP cycle (patient B) clears local PHI + owner stamp and contaminates restore.
 patient_b = _otp("+15553334444")
 assert patient_a["identity_id"] != patient_b["identity_id"]
 assert fake.get(sid, vp.BACKEND_TRANSCRIPT_OWNER_KEY) is None, (
     "FAIL: new OTP left backend transcript owner stamp"
 )
+assert fake.get(sid, vp.BACKEND_TRANSCRIPT_CONTAMINATED_KEY) not in (None, "", 0, "0"), (
+    "FAIL: new OTP did not mark visitor transcript contaminated"
+)
 assert not vp.identity_owns_backend_transcript(sid, patient_b, bot), (
     "FAIL: later OTP identity can restore prior patient's backend transcript"
 )
 
-# Patient B must save under their own identity before restore is allowed.
+# Patient B saving must NOT re-stamp ownership — MaximEyes still holds patient A's
+# messages under the same visitor_id.
 vp.mark_backend_transcript_owner(sid, bot_id=bot)
-assert vp.identity_owns_backend_transcript(sid, patient_b, bot)
+assert fake.get(sid, vp.BACKEND_TRANSCRIPT_OWNER_KEY) is None, (
+    "FAIL: later saver overwrote ownership stamp on contaminated visitor"
+)
+assert not vp.identity_owns_backend_transcript(sid, patient_b, bot), (
+    "FAIL: last saver unlocked prior patient's visitor-keyed transcript"
+)
 assert not vp.identity_owns_backend_transcript(sid, patient_a, bot)
 
-# Expiry must drop the stamp with the rest of PHI.
-stale = dict(patient_b)
+# Fresh visitor: first OTP may still stamp and restore.
+sid2 = "visitor-fresh-transcript"
+
+
+def _otp_on(session: str, phone: str) -> dict:
+    vp.remember_otp_challenge(
+        session,
+        phone=phone,
+        email="",
+        is_sms=True,
+        is_email=False,
+        bot_id=bot,
+        account_id="acct-1",
+    )
+    vp.store_otp_verified_identity(
+        session,
+        "demo",
+        {
+            "first_name": "Pat",
+            "last_name": "ient",
+            "phone_number": phone,
+            "email_id": "",
+            "dob": "01/01/1990",
+        },
+        bot_id=bot,
+        account_id="acct-1",
+    )
+    identity = vp.get_verified_identity(session)
+    assert identity is not None
+    return identity
+
+
+patient_c = _otp_on(sid2, "+15554445555")
+assert fake.get(sid2, vp.BACKEND_TRANSCRIPT_CONTAMINATED_KEY) in (None, "", 0, "0")
+vp.mark_backend_transcript_owner(sid2, bot_id=bot)
+assert vp.identity_owns_backend_transcript(sid2, patient_c, bot), (
+    "FAIL: first OTP on a fresh visitor cannot restore its own transcript"
+)
+
+# Expiry must contaminate so the next OTP on the same JWT cannot re-stamp.
+stale = dict(patient_c)
 stale["verified_at"] = time.time() - (vp.VERIFIED_IDENTITY_MAX_AGE_SECONDS + 10)
-fake.set(sid, vp.VERIFIED_IDENTITY_KEY, stale)
-assert vp.get_verified_identity(sid) is None
-assert fake.get(sid, vp.BACKEND_TRANSCRIPT_OWNER_KEY) is None, (
+fake.set(sid2, vp.VERIFIED_IDENTITY_KEY, stale)
+assert vp.get_verified_identity(sid2) is None
+assert fake.get(sid2, vp.BACKEND_TRANSCRIPT_CONTAMINATED_KEY) not in (None, "", 0, "0"), (
+    "FAIL: OTP expiry did not block later restore on same visitor"
+)
+assert fake.get(sid2, vp.BACKEND_TRANSCRIPT_OWNER_KEY) is None, (
     "FAIL: transcript owner stamp survived OTP expiry"
 )
 
@@ -189,11 +240,25 @@ vp_src = (ROOT / "Helper" / "verified_patient.py").read_text(
     encoding="utf-8", errors="replace"
 )
 assert "BACKEND_TRANSCRIPT_OWNER_KEY" in vp_src
-assert "BACKEND_TRANSCRIPT_OWNER_KEY" in vp_src[
-    vp_src.find("def clear_visitor_phi_state") : vp_src.find("def clear_visitor_phi_state")
-    + 900
-], "FAIL: clear_visitor_phi_state does not scrub transcript owner"
+assert "BACKEND_TRANSCRIPT_CONTAMINATED_KEY" in vp_src
+assert "invalidate_backend_transcript_restore" in vp_src
+clear_fn = vp_src[
+    vp_src.find("def clear_visitor_phi_state") : vp_src.find(
+        "def clear_verified_identity"
+    )
+]
+assert "BACKEND_TRANSCRIPT_OWNER_KEY" in clear_fn, (
+    "FAIL: clear_visitor_phi_state does not scrub transcript owner"
+)
+# Contamination flag must survive clear_visitor_phi_state's redis_delete loop.
+keys_loop = clear_fn[clear_fn.find("for key in") : clear_fn.find("):", clear_fn.find("for key in")) + 2]
+assert "BACKEND_TRANSCRIPT_CONTAMINATED_KEY" not in keys_loop, (
+    "FAIL: clear_visitor_phi_state must not wipe the contamination flag"
+)
 
 if fail:
     raise SystemExit(1)
-print("OK: homeSessionApi ties sessionMessagesList to transcript-author OTP identity")
+print(
+    "OK: homeSessionApi ties sessionMessagesList to continuous transcript author; "
+    "last-saver cannot unlock prior patients"
+)
