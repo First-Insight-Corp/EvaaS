@@ -65,4 +65,23 @@ assert not re.search(
     dev,
 ), "FAIL: appointment cards still use innerHTML with raw reasonName"
 
+# send_message must not interpolate raw patient/suggestion text into HTML.
+send_fn = dev[dev.find("async function send_message") : dev.find("async function send_message") + 12000]
+assert "append_user_message(message)" in send_fn, (
+    "FAIL: send_message must use append_user_message (escaped)"
+)
+# Live user-bubble template must not still use raw ${message}.
+send_live = "\n".join(
+    ln for ln in send_fn.splitlines() if not ln.lstrip().startswith("//")
+)
+assert re.search(r"\$\{message\}", send_live) is None, (
+    "FAIL: send_message still interpolates raw ${message}"
+)
+assert "safeHttpUrl" in dev and "safeCssColor" in dev
+assert "function formatBotAnswerHtml" in dev
+# Admin avatar must not be interpolated raw in the send_message loader.
+assert "${chatBotAvatarPath}" not in send_live.split("success:")[0], (
+    "FAIL: send_message loader still uses raw chatBotAvatarPath"
+)
+
 print("OK: dev.html escapes practice/backend strings before HTML insert")
