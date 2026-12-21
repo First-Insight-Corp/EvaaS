@@ -773,6 +773,21 @@ def _bump_counter(key: str, window: int) -> int:
         return 1
 
 
+def _decr_counter(key: str) -> None:
+    """Refund one unit after a denied reservation (best-effort)."""
+    from django.core.cache import cache
+
+    try:
+        left = int(cache.decr(key))
+        if left <= 0:
+            cache.delete(key)
+    except Exception:
+        try:
+            cache.delete(key)
+        except Exception:
+            pass
+
+
 def _challenge_fail_count(challenge: Optional[dict[str, Any]]) -> int:
     if not challenge:
         return 0
@@ -1023,9 +1038,10 @@ def reserve_otp_send(
     """
     Atomically consume one OTP-send slot before calling CB_SendOTP.
 
-    Budgets include recipient-wide short windows (15m + 1h) so rotating IP /
-    session cannot mint unbounded codes against one contact, plus channel
-    practice/global caps for SMS and email.
+    Caller-scoped budgets (session / IP / recipient+IP) are consumed first.
+    Shared budgets (recipient-wide, practice, global) are bumped only after
+    those pass; if a shared cap then rejects, those shared units are refunded
+    so a refused request cannot drain OTP for every practice.
     """
     if request is not None and not client_ip:
         client_ip = _client_ip_from_request(request)
@@ -1037,13 +1053,7 @@ def reserve_otp_send(
     ):
         return False
 
-    recipient_count = _bump_counter(
-        _otp_send_recipient_global_key(challenge), OTP_SEND_WINDOW_SECONDS
-    )
-    recipient_hourly = _bump_counter(
-        _otp_send_recipient_hourly_key(challenge),
-        OTP_SEND_RECIPIENT_HOURLY_SECONDS,
-    )
+    # 1) Caller-controlled scopes first — never touch shared yet.
     recipient_ip_count = _bump_counter(
         _otp_send_ip_key(challenge, ip), OTP_SEND_WINDOW_SECONDS
     )
@@ -1056,32 +1066,49 @@ def reserve_otp_send(
     )
     ip_count = _bump_counter(_otp_send_ip_global_key(ip), OTP_SEND_WINDOW_SECONDS)
 
+    if (
+        recipient_ip_count > MAX_OTP_SENDS
+        or any(c > MAX_OTP_SENDS for c in session_recipient_counts)
+        or session_count > MAX_OTP_SENDS_PER_SESSION
+        or ip_count > MAX_OTP_SENDS_PER_IP
+    ):
+        return False
+
+    # 2) Shared scopes only after the caller cleared their own limits.
+    shared_keys: list[str] = []
+    recipient_key = _otp_send_recipient_global_key(challenge)
+    recipient_hourly_key = _otp_send_recipient_hourly_key(challenge)
+    recipient_count = _bump_counter(recipient_key, OTP_SEND_WINDOW_SECONDS)
+    shared_keys.append(recipient_key)
+    recipient_hourly = _bump_counter(
+        recipient_hourly_key, OTP_SEND_RECIPIENT_HOURLY_SECONDS
+    )
+    shared_keys.append(recipient_hourly_key)
+
     practice_sms = 0
     global_sms = 0
     practice_email = 0
     global_email = 0
     if challenge.get("is_sms"):
-        practice_sms = _bump_counter(
-            _otp_send_practice_key(practice), OTP_SMS_BUDGET_WINDOW_SECONDS
-        )
-        global_sms = _bump_counter(
-            _otp_send_global_sms_key(), OTP_SMS_BUDGET_WINDOW_SECONDS
-        )
+        sms_practice_key = _otp_send_practice_key(practice)
+        sms_global_key = _otp_send_global_sms_key()
+        practice_sms = _bump_counter(sms_practice_key, OTP_SMS_BUDGET_WINDOW_SECONDS)
+        shared_keys.append(sms_practice_key)
+        global_sms = _bump_counter(sms_global_key, OTP_SMS_BUDGET_WINDOW_SECONDS)
+        shared_keys.append(sms_global_key)
     if challenge.get("is_email"):
+        email_practice_key = _otp_send_email_practice_key(practice)
+        email_global_key = _otp_send_global_email_key()
         practice_email = _bump_counter(
-            _otp_send_email_practice_key(practice), OTP_EMAIL_BUDGET_WINDOW_SECONDS
+            email_practice_key, OTP_EMAIL_BUDGET_WINDOW_SECONDS
         )
-        global_email = _bump_counter(
-            _otp_send_global_email_key(), OTP_EMAIL_BUDGET_WINDOW_SECONDS
-        )
+        shared_keys.append(email_practice_key)
+        global_email = _bump_counter(email_global_key, OTP_EMAIL_BUDGET_WINDOW_SECONDS)
+        shared_keys.append(email_global_key)
 
-    if (
+    shared_denied = (
         recipient_count > MAX_OTP_SENDS_PER_RECIPIENT
         or recipient_hourly > MAX_OTP_SENDS_PER_RECIPIENT_HOURLY
-        or recipient_ip_count > MAX_OTP_SENDS
-        or any(c > MAX_OTP_SENDS for c in session_recipient_counts)
-        or session_count > MAX_OTP_SENDS_PER_SESSION
-        or ip_count > MAX_OTP_SENDS_PER_IP
         or (
             challenge.get("is_sms")
             and (
@@ -1096,7 +1123,11 @@ def reserve_otp_send(
                 or global_email > MAX_OTP_EMAIL_PER_HOUR_GLOBAL
             )
         )
-    ):
+    )
+    if shared_denied:
+        # Give shared units back — a deny must not starve other practices/users.
+        for key in shared_keys:
+            _decr_counter(key)
         return False
     return True
 

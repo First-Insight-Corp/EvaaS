@@ -58,6 +58,12 @@ class _Cache:
         _cache_data[key] = int(_cache_data[key]) + 1
         return _cache_data[key]
 
+    def decr(self, key):  # type: ignore[no-untyped-def]
+        if key not in _cache_data:
+            raise ValueError("missing")
+        _cache_data[key] = int(_cache_data[key]) - 1
+        return _cache_data[key]
+
     def get(self, key, default=None):  # type: ignore[no-untyped-def]
         return _cache_data.get(key, default)
 
@@ -84,6 +90,7 @@ from chat_bot.Helper.verified_patient import (  # noqa: E402
     MAX_OTP_SENDS_PER_IP,
     MAX_OTP_SENDS_PER_RECIPIENT,
     MAX_OTP_SENDS_PER_RECIPIENT_HOURLY,
+    MAX_OTP_SENDS_PER_SESSION,
     MAX_OTP_SMS_PER_HOUR_GLOBAL,
     MAX_OTP_SMS_PER_PRACTICE_PER_HOUR,
     OTP_CODE_DIGITS,
@@ -94,6 +101,9 @@ from chat_bot.Helper.verified_patient import (  # noqa: E402
     _otp_attempt_keys,
     _otp_recipient_guesses_hourly_key,
     _otp_recipient_ip_lifetime_key,
+    _otp_send_global_sms_key,
+    _otp_send_practice_key,
+    _otp_send_recipient_global_key,
     clear_otp_failures,
     generate_otp_code,
     get_otp_challenge,
@@ -427,6 +437,61 @@ assert not reserve_otp_send(
     practice="practice-budget",
 ), "FAIL: practice SMS budget missing"
 
+# Denied caller-scoped requests must not burn shared practice/global/recipient budgets.
+_store.clear()
+_cache_data.clear()
+shared_phone = {
+    "is_sms": True,
+    "is_email": False,
+    "phone": "5554443333",
+    "email": "",
+}
+# Exhaust this session's send budget (caller-scoped).
+for i in range(MAX_OTP_SENDS_PER_SESSION):
+    # Rotate recipient so per-recipient caps do not trip first.
+    ch_sess = {
+        "is_sms": True,
+        "is_email": False,
+        "phone": f"555200{i:04d}"[-10:],
+        "email": "",
+    }
+    assert reserve_otp_send(
+        "sess-drain", ch_sess, client_ip="203.0.113.11", practice="practice-shared"
+    ), i
+practice_before = int(_cache_data.get(_otp_send_practice_key("practice-shared")) or 0)
+global_before = int(_cache_data.get(_otp_send_global_sms_key()) or 0)
+# Further attempts from the same exhausted session must be denied without
+# consuming shared counters (different recipient so recipient caps are fresh).
+assert not reserve_otp_send(
+    "sess-drain",
+    shared_phone,
+    client_ip="203.0.113.11",
+    practice="practice-shared",
+), "FAIL: exhausted session should be denied"
+assert int(_cache_data.get(_otp_send_practice_key("practice-shared")) or 0) == practice_before, (
+    "FAIL: denied session request burned practice SMS budget"
+)
+assert int(_cache_data.get(_otp_send_global_sms_key()) or 0) == global_before, (
+    "FAIL: denied session request burned global SMS budget"
+)
+assert (_otp_send_recipient_global_key(shared_phone) not in _cache_data), (
+    "FAIL: denied session request bumped recipient-wide send budget"
+)
+# Refund path: shared over-cap must restore shared counters.
+_store.clear()
+_cache_data.clear()
+pre = {"is_sms": True, "is_email": False, "phone": "5557776666", "email": ""}
+_cache_data[_otp_send_recipient_global_key(pre)] = MAX_OTP_SENDS_PER_RECIPIENT
+assert not reserve_otp_send(
+    "sess-refund", pre, client_ip="198.51.100.9", practice="practice-refund"
+), "FAIL: at-cap recipient send should deny"
+assert int(_cache_data.get(_otp_send_recipient_global_key(pre)) or 0) == MAX_OTP_SENDS_PER_RECIPIENT, (
+    "FAIL: shared recipient counter not refunded after deny"
+)
+assert int(_cache_data.get(_otp_send_practice_key("practice-refund")) or 0) == 0, (
+    "FAIL: practice budget left elevated after shared deny refund"
+)
+
 src = (ROOT / "DataAccess" / "AppointmentDA.py").read_text(encoding="utf-8", errors="replace")
 send = src[src.find("def send_otp_api") : src.find("def validate_otp_api")]
 assert "reserve_otp_send" in send
@@ -466,11 +531,17 @@ assert "MAX_OTP_SENDS_PER_RECIPIENT" in code
 assert "MAX_OTP_RECIPIENT_GUESSES_HOURLY" in code
 assert "OTP_CODE_DIGITS" in code
 assert "def reserve_otp_send" in code
+assert "def _decr_counter" in code
 assert "def generate_otp_code" in code
 assert "def sms_destination_allowed" in code
 assert "otp_send_ip:" in code
 assert "clear_otp_challenge(session_id)" in code
+# Shared budgets must not be bumped before caller-scoped checks.
+fn = code[code.find("def reserve_otp_send") : code.find("def record_otp_send")]
+assert fn.find("_otp_send_session_key") < fn.find("_otp_send_recipient_global_key")
+assert fn.find("_otp_send_ip_global_key") < fn.find("_otp_send_practice_key")
+assert "_decr_counter" in fn
 print(
     "OK: OTP uses 6-digit keyspace + recipient send/guess caps + "
-    "SMS/email budgets (no multi-day contact lockout)"
+    "SMS/email budgets; shared budgets not burned on deny"
 )
