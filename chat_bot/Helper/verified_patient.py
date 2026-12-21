@@ -827,12 +827,10 @@ MAX_OTP_RECIPIENT_GUESSES_HOURLY = 20
 OTP_RECIPIENT_GUESSES_HOURLY_SECONDS = 60 * 60
 MAX_OTP_SENDS = 3
 OTP_SEND_WINDOW_SECONDS = 15 * 60
-# Recipient-wide code issuance — independent of attacker-rotated IP/session.
-# Short windows only (15m + 1h); multi-day contact lockouts stay gone.
-MAX_OTP_SENDS_PER_RECIPIENT = 3
-MAX_OTP_SENDS_PER_RECIPIENT_HOURLY = 6
-OTP_SEND_RECIPIENT_HOURLY_SECONDS = 60 * 60
-# Caps not tied to recipient — stop SMS-pumping via rotating destinations / reminted JWTs.
+# No recipient-wide send caps: any guest who knows a phone/email could exhaust
+# them and stop the patient from receiving OTP. Bound sends with caller-scoped
+# keys (session / IP / recipient+IP) plus tenant/global channel budgets instead.
+# Caps not tied to a single contact — stop SMS-pumping via rotating destinations / reminted JWTs.
 MAX_OTP_SENDS_PER_SESSION = 5
 MAX_OTP_SENDS_PER_IP = 10
 # Tenant + global channel budgets — IP/session alone must not allow uncapped OTP.
@@ -971,10 +969,6 @@ def _otp_send_global_email_key() -> str:
     return "otp_send_email_global"
 
 
-def _otp_send_recipient_hourly_key(challenge: dict[str, Any]) -> str:
-    return f"otp_send_recipient_hourly:{otp_recipient_key(challenge)}"
-
-
 def _otp_recipient_guesses_hourly_key(challenge: dict[str, Any]) -> str:
     return f"otp_fail_recipient_hourly:{otp_recipient_key(challenge)}"
 
@@ -991,10 +985,6 @@ def _otp_recipient_ip_lifetime_key(challenge: dict[str, Any], client_ip: str) ->
         f"otp_fail_recipient_ip_lifetime:"
         f"{otp_recipient_key(challenge)}:{_normalize_client_ip(client_ip)}"
     )
-
-
-def _otp_send_recipient_global_key(challenge: dict[str, Any]) -> str:
-    return f"otp_send_recipient:{otp_recipient_key(challenge)}"
 
 
 # Back-compat aliases for tests / older names.
@@ -1303,16 +1293,8 @@ def otp_send_blocked(
         client_ip = _client_ip_from_request(request)
     ip = _normalize_client_ip(client_ip)
     # Attacker who already burned failure budget from this IP cannot keep
-    # requesting codes for the same victim; the owner on another IP still can
-    # unless the short recipient-wide send windows are exhausted.
+    # requesting codes for the same victim; the owner on another IP still can.
     if _recipient_ip_failures_at_cap(challenge, ip):
-        return True
-    if int(cache.get(_otp_send_recipient_global_key(challenge)) or 0) >= MAX_OTP_SENDS_PER_RECIPIENT:
-        return True
-    if (
-        int(cache.get(_otp_send_recipient_hourly_key(challenge)) or 0)
-        >= MAX_OTP_SENDS_PER_RECIPIENT_HOURLY
-    ):
         return True
     if int(cache.get(_otp_send_ip_key(challenge, ip)) or 0) >= MAX_OTP_SENDS:
         return True
@@ -1388,9 +1370,9 @@ def release_otp_send_shared(
     """
     Refund tenant/global shared OTP budgets after CB_SendOTP fails.
 
-    Caller-scoped and recipient counters stay — only budgets that lock out
-    every patient of a tenant (or the platform) are given back when nothing
-    was actually delivered.
+    Caller-scoped counters stay (they bound that guest). Shared tenant/global
+    (+ per-IP shared contribution) units are given back when nothing was
+    actually delivered, so a failed send cannot starve other patients.
     """
     if request is not None and not client_ip:
         client_ip = _client_ip_from_request(request)
@@ -1413,9 +1395,12 @@ def reserve_otp_send(
     Atomically consume one OTP-send slot before calling CB_SendOTP.
 
     Caller-scoped budgets (session / IP / recipient+IP) are consumed first.
-    Shared budgets (recipient-wide, tenant account, global) are bumped only after
-    those pass; if a shared cap then rejects, those shared units are refunded
-    so a refused request cannot drain OTP for every tenant.
+    Shared budgets (tenant account, global, per-IP shared contribution) are
+    bumped only after those pass; if a shared cap then rejects, those shared
+    units are refunded so a refused request cannot drain OTP for every tenant.
+
+    There is no recipient-wide send counter: a guest who knows a contact must
+    not be able to exhaust a budget that blocks the patient on another IP.
 
     Per-IP hourly caps also bound how much of the shared tenant/global budgets
     one source may consume. On CB_SendOTP failure, call release_otp_send_shared
@@ -1460,14 +1445,6 @@ def reserve_otp_send(
     #    Per-IP shared contribution is part of this group so one source cannot
     #    drain tenant/global alone by rotating fictitious recipients.
     shared_keys: list[str] = []
-    recipient_key = _otp_send_recipient_global_key(challenge)
-    recipient_hourly_key = _otp_send_recipient_hourly_key(challenge)
-    recipient_count = _bump_counter(recipient_key, OTP_SEND_WINDOW_SECONDS)
-    shared_keys.append(recipient_key)
-    recipient_hourly = _bump_counter(
-        recipient_hourly_key, OTP_SEND_RECIPIENT_HOURLY_SECONDS
-    )
-    shared_keys.append(recipient_hourly_key)
 
     tenant_sms = 0
     global_sms = 0
@@ -1499,9 +1476,7 @@ def reserve_otp_send(
         shared_keys.append(email_global_key)
 
     shared_denied = (
-        recipient_count > MAX_OTP_SENDS_PER_RECIPIENT
-        or recipient_hourly > MAX_OTP_SENDS_PER_RECIPIENT_HOURLY
-        or (
+        (
             challenge.get("is_sms")
             and (
                 shared_sms_ip > MAX_OTP_SHARED_SMS_PER_IP_PER_HOUR
