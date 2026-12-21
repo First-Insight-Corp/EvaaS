@@ -8,7 +8,7 @@ from langchain_core.messages import HumanMessage, AIMessage, SystemMessage
 # from tools.cancel_tool import cancel_appointment
 from chat_bot.tools.rag_tool import rag_retrieval_tool
 from langchain_core.prompts import ChatPromptTemplate
-from chat_bot.config import OPENAI_API_KEY, HELICONE_API_KEY
+from chat_bot.config import OPENAI_API_KEY
 # from langchain.prompts import ChatPromptTemplate, SystemMessagePromptTemplate, HumanMessagePromptTemplate
 from langchain_core.prompts import (
     ChatPromptTemplate,

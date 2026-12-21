@@ -60,7 +60,6 @@ from chat_bot.config import (
     # BM25_VALUES_JSON,
     AZURE_OPENAI_API_KEY,
     AZURE_OPENAI_ENDPOINT,
-    HELICONE_API_KEY,
     PINECONE_BOT,
     OPENAI_API_KEY,
     LLM_PREFERENCE
@@ -189,7 +188,6 @@ class LLMInterface:
                     
             self.AZURE_OPENAI_ENDPOINT = AZURE_OPENAI_ENDPOINT
             self.AZURE_OPENAI_API_KEY = AZURE_OPENAI_API_KEY
-            self.HELICONE_API_KEY = HELICONE_API_KEY
 
             device = "cuda" if torch.cuda.is_available() else "cpu"
             try:
@@ -214,37 +212,21 @@ class LLMInterface:
                 MAX_EVAA_LLM_TIMEOUT_SECONDS,
             )
 
-            # Default SDK timeout is 600s with 2 retries — guests can pin workers for minutes.
+            # Call providers directly — do not route PHI chat prompts/completions through
+            # a third-party logging/caching proxy (e.g. Helicone).
             self.openaiclient = OpenAI(
-            api_key=OPENAI_API_KEY,
-            base_url="https://oai.helicone.ai/v1",
-            timeout=MAX_EVAA_LLM_TIMEOUT_SECONDS,
-            max_retries=MAX_EVAA_LLM_MAX_RETRIES,
-            default_headers= {  
-                "Helicone-Auth": f"Bearer {HELICONE_API_KEY}",
-            }
-            )   
-            
-            
-            self.azureclient = AzureOpenAI(
-                # azure_endpoint = self.AZURE_OPENAI_ENDPOINT,
-                api_key=self.AZURE_OPENAI_API_KEY,
-                api_version="2024-12-01-preview",
-                # api_version="2024-08-01-preview",
+                api_key=OPENAI_API_KEY,
                 timeout=MAX_EVAA_LLM_TIMEOUT_SECONDS,
                 max_retries=MAX_EVAA_LLM_MAX_RETRIES,
+            )
 
-                base_url="https://oai.helicone.ai/openai/deployments/gpt-4o",
-                default_headers={
-                    # "Helicone-OpenAI-Api-Base": "https://akash-m4s75z2z-eastus.openai.azure.com",
-                    "Helicone-OpenAI-Api-Base": "https://akash-m4sc17vt-canadaeast.openai.azure.com/",
-                    "Helicone-Auth": f"Bearer {self.HELICONE_API_KEY}",
-                    "api-key": f"{self.AZURE_OPENAI_API_KEY}",
-                },
-                default_query={
-                    "api-version": "2024-12-01-preview"
-                }
-                )
+            self.azureclient = AzureOpenAI(
+                azure_endpoint=self.AZURE_OPENAI_ENDPOINT,
+                api_key=self.AZURE_OPENAI_API_KEY,
+                api_version="2024-12-01-preview",
+                timeout=MAX_EVAA_LLM_TIMEOUT_SECONDS,
+                max_retries=MAX_EVAA_LLM_MAX_RETRIES,
+            )
 
         except Exception as e:
             print(f"LLM Interface error during initialization: {e}")
@@ -529,25 +511,7 @@ class LLMInterface:
                     temperature=0,
                     max_tokens=MAX_EVAA_CONTEXTUAL_QUERY_TOKENS,
                     # function_call="auto",
-                    # response_format = response_format,
-                    extra_headers={
-                        "Helicone-Auth": f"Bearer {self.HELICONE_API_KEY}",
-                        "Helicone-Property-Session_id": session_id, # Example 1
-                        "Helicone-Property-Practice": product, # Example 2
-                        "Helicone-Request-Id": f"prompt_{session_id}_{product}",  # Example 2
-                        "Helicone-Prompt-Id": f"prompt_1_{product}",  
-                        "Helicone-Session-Id": session_id, # Example 2
-                        "Helicone-Session-Name": product, # Example 2
-                        "Helicone-User-Id": product, # Example 2
-                        "Helicone-Property-Environment": "Evaa-server-1",
-                        "Helicone-Property-Feature": "chatbot",
-                        # "Helicone-RateLimit-Policy": "1;w=120;u=request;s=Environment",
-                        "Helicone-Property-Prompt-Type": "conversation", 
-                        "Helicone-Cache-Enabled": "true", # make sure cache is enabled
-                        "Cache-Control": "max-age = 2592000", # change cache limit (optional)
-                        "Helicone-Cache-Bucket-Max-Size": "1", # configure cache bucket size (optional)
-                        "Helicone-Cache-Seed": f"{product}_seed" 
-                    }
+                    # response_format = response_format
                 )
             
         elif self.flag_for_llm=='OPENAI':
@@ -557,25 +521,7 @@ class LLMInterface:
                 model="gpt-4o",
                 # model="gpt-4o-mini",
                 temperature=0,
-                max_tokens=MAX_EVAA_CONTEXTUAL_QUERY_TOKENS,
-                extra_headers={
-                            "Helicone-Auth": f"Bearer {self.HELICONE_API_KEY}",
-                            "Helicone-Property-Session_id": session_id, # Example 1
-                            "Helicone-Property-Practice": product, # Example 2
-                            "Helicone-Request-Id": f"prompt_{session_id}_{product}",  # Example 2
-                            "Helicone-Prompt-Id": f"prompt_1_{product}",  
-                            "Helicone-Session-Id": session_id, # Example 2
-                            "Helicone-Session-Name": product, # Example 2
-                            "Helicone-User-Id": product, # Example 2
-                            "Helicone-Property-Environment": "Evaa-server-1",
-                            "Helicone-Property-Feature": "chatbot",
-                            # "Helicone-RateLimit-Policy": "1;w=120;u=request;s=Environment",
-                            "Helicone-Property-Prompt-Type": "conversation", 
-                            "Helicone-Cache-Enabled": "true", # make sure cache is enabled
-                            "Cache-Control": "max-age = 2592000", # change cache limit (optional)
-                            "Helicone-Cache-Bucket-Max-Size": "1", # configure cache bucket size (optional)
-                            "Helicone-Cache-Seed": f"{product}_seed" 
-                        }
+                max_tokens=MAX_EVAA_CONTEXTUAL_QUERY_TOKENS
             )
             
         
@@ -653,25 +599,7 @@ class LLMInterface:
                                     # functions=functions,
                                     # temperature=0.5,  
                                     # function_call="auto",
-                                    # response_format = response_format,
-                                    extra_headers={
-                                    "Helicone-Auth": f"Bearer {self.HELICONE_API_KEY}",
-                                    "Helicone-Property-Session_id": session_id, # Example 1
-                                    "Helicone-Property-Practice": product, # Example 2
-                                    "Helicone-Request-Id": f"prompt_{session_id}_{product}",  # Example 2
-                                    "Helicone-Prompt-Id": f"prompt_1_{product}",  
-                                    "Helicone-Session-Id": session_id, # Example 2
-                                    "Helicone-Session-Name": product, # Example 2
-                                    "Helicone-User-Id": product, # Example 2
-                                    "Helicone-Property-Environment": "Evaa-server-1",
-                                    "Helicone-Property-Feature": "chatbot",
-                                    # "Helicone-RateLimit-Policy": "1;w=120;u=request;s=Environment",
-                                    "Helicone-Property-Prompt-Type": "conversation", 
-                                    "Helicone-Cache-Enabled": "true", # make sure cache is enabled
-                                    "Cache-Control": "max-age = 2592000", # change cache limit (optional)
-                                    "Helicone-Cache-Bucket-Max-Size": "1", # configure cache bucket size (optional)
-                                    "Helicone-Cache-Seed": f"{product}_seed" 
-                                }
+                                    # response_format = response_format
                                 )
                     
             
@@ -682,25 +610,7 @@ class LLMInterface:
                         model="gpt-4o",
                         # model="gpt-4o-mini",
                         temperature=0.8,
-                        max_tokens=MAX_EVAA_FORMAT_ANSWER_TOKENS,
-                        extra_headers={
-                        "Helicone-Auth": f"Bearer {self.HELICONE_API_KEY}",
-                        "Helicone-Property-Session_id": session_id, # Example 1
-                        "Helicone-Property-Practice": product, # Example 2
-                        "Helicone-Request-Id": f"prompt_{session_id}_{product}",  # Example 2
-                        "Helicone-Prompt-Id": f"prompt_1_{product}",  
-                        "Helicone-Session-Id": session_id, # Example 2
-                        "Helicone-Session-Name": product, # Example 2
-                        "Helicone-User-Id": product, # Example 2
-                        "Helicone-Property-Environment": "Evaa-server-1",
-                        "Helicone-Property-Feature": "chatbot",
-                        # "Helicone-RateLimit-Policy": "1;w=120;u=request;s=Environment",
-                        "Helicone-Property-Prompt-Type": "conversation", 
-                        "Helicone-Cache-Enabled": "true", # make sure cache is enabled
-                        "Cache-Control": "max-age = 2592000", # change cache limit (optional)
-                        "Helicone-Cache-Bucket-Max-Size": "1", # configure cache bucket size (optional)
-                        "Helicone-Cache-Seed": f"{product}_seed" 
-                    }
+                        max_tokens=MAX_EVAA_FORMAT_ANSWER_TOKENS
                     )
           
           
@@ -907,25 +817,7 @@ class LLMInterface:
                     # model="gpt-4o",
                     messages=messages,
                     response_format = response_format,
-                    max_tokens=MAX_EVAA_OUTPUT_TOKENS,
-                    extra_headers={
-                        "Helicone-Auth": f"Bearer {self.HELICONE_API_KEY}",
-                        "Helicone-Property-Session_id": session_id, # Example 1
-                        "Helicone-Property-Practice": product, # Example 2
-                        "Helicone-Request-Id": f"prompt_{session_id}_{product}",  # Example 2
-                        "Helicone-Prompt-Id": f"prompt_1_{product}",  
-                        "Helicone-Session-Id": session_id, # Example 2
-                        "Helicone-Session-Name": product, # Example 2
-                        "Helicone-User-Id": product, # Example 2
-                        "Helicone-Property-Environment": "Evaa-server-1",
-                        "Helicone-Property-Feature": "chatbot",
-                        # "Helicone-RateLimit-Policy": "1;w=120;u=request;s=Environment",
-                        "Helicone-Property-Prompt-Type": "conversation", 
-                        "Helicone-Cache-Enabled": "true", # make sure cache is enabled
-                        "Cache-Control": "max-age = 2592000", # change cache limit (optional)
-                        "Helicone-Cache-Bucket-Max-Size": "1", # configure cache bucket size (optional)
-                        "Helicone-Cache-Seed": f"{product}_seed" 
-                    }
+                    max_tokens=MAX_EVAA_OUTPUT_TOKENS
                 )
                 
             elif self.flag_for_llm == "OPENAI":
@@ -936,25 +828,7 @@ class LLMInterface:
                     model="gpt-4o",
                     response_format= response_format,
                     temperature=0.8,
-                    max_tokens=MAX_EVAA_OUTPUT_TOKENS,
-                    extra_headers={
-                        "Helicone-Auth": f"Bearer {self.HELICONE_API_KEY}",
-                        "Helicone-Property-Session_id": session_id, # Example 1
-                        "Helicone-Property-Practice": product, # Example 2
-                        "Helicone-Request-Id": f"prompt_{session_id}_{product}",  # Example 2
-                        "Helicone-Prompt-Id": f"prompt_1_{product}",  
-                        "Helicone-Session-Id": session_id, # Example 2
-                        "Helicone-Session-Name": product, # Example 2
-                        "Helicone-User-Id": product, # Example 2
-                        "Helicone-Property-Environment": "Evaa-server-1",
-                        "Helicone-Property-Feature": "chatbot",
-                        # "Helicone-RateLimit-Policy": "1;w=120;u=request;s=Environment",
-                        "Helicone-Property-Prompt-Type": "conversation", 
-                        "Helicone-Cache-Enabled": "true", # make sure cache is enabled
-                        "Cache-Control": "max-age = 2592000", # change cache limit (optional)
-                        "Helicone-Cache-Bucket-Max-Size": "1", # configure cache bucket size (optional)
-                        "Helicone-Cache-Seed": f"{product}_seed" 
-                    }
+                    max_tokens=MAX_EVAA_OUTPUT_TOKENS
                 )
                 
         
@@ -1164,24 +1038,7 @@ class LLMInterface:
         #             # model="gpt-4o",
         #             messages=messages,
         #             response_format = response_format,
-        #             extra_headers={
-        #                 "Helicone-Auth": f"Bearer {self.HELICONE_API_KEY}",
-        #                 "Helicone-Property-Session_id": session_id, # Example 1
-        #                 "Helicone-Property-Practice": product, # Example 2
-        #                 "Helicone-Request-Id": f"prompt_{session_id}_{product}",  # Example 2
-        #                 "Helicone-Prompt-Id": f"prompt_1_{product}",  
-        #                 "Helicone-Session-Id": session_id, # Example 2
-        #                 "Helicone-Session-Name": product, # Example 2
-        #                 "Helicone-User-Id": product, # Example 2
-        #                 "Helicone-Property-Environment": "Evaa-server-1",
-        #                 "Helicone-Property-Feature": "chatbot",
-        #                 # "Helicone-RateLimit-Policy": "1;w=120;u=request;s=Environment",
-        #                 "Helicone-Property-Prompt-Type": "conversation", 
-        #                 "Helicone-Cache-Enabled": "true", # make sure cache is enabled
-        #                 "Cache-Control": "max-age = 2592000", # change cache limit (optional)
-        #                 "Helicone-Cache-Bucket-Max-Size": "1", # configure cache bucket size (optional)
-        #                 "Helicone-Cache-Seed": f"{product}_seed" 
-        #             }
+        #             
         #         )
                 
         #     elif self.flag_for_llm == "OPENAI":
@@ -1192,24 +1049,7 @@ class LLMInterface:
         #             model="gpt-4o",
         #             response_format= response_format,
         #             temperature=0.8,
-        #             extra_headers={
-        #                 "Helicone-Auth": f"Bearer {self.HELICONE_API_KEY}",
-        #                 "Helicone-Property-Session_id": session_id, # Example 1
-        #                 "Helicone-Property-Practice": product, # Example 2
-        #                 "Helicone-Request-Id": f"prompt_{session_id}_{product}",  # Example 2
-        #                 "Helicone-Prompt-Id": f"prompt_1_{product}",  
-        #                 "Helicone-Session-Id": session_id, # Example 2
-        #                 "Helicone-Session-Name": product, # Example 2
-        #                 "Helicone-User-Id": product, # Example 2
-        #                 "Helicone-Property-Environment": "Evaa-server-1",
-        #                 "Helicone-Property-Feature": "chatbot",
-        #                 # "Helicone-RateLimit-Policy": "1;w=120;u=request;s=Environment",
-        #                 "Helicone-Property-Prompt-Type": "conversation", 
-        #                 "Helicone-Cache-Enabled": "true", # make sure cache is enabled
-        #                 "Cache-Control": "max-age = 2592000", # change cache limit (optional)
-        #                 "Helicone-Cache-Bucket-Max-Size": "1", # configure cache bucket size (optional)
-        #                 "Helicone-Cache-Seed": f"{product}_seed" 
-        #             }
+        #             
         #         )
                 
         
