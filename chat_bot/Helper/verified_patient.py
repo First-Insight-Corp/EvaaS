@@ -599,6 +599,9 @@ MAX_OTP_SMS_PER_PRACTICE_PER_HOUR = 30
 MAX_OTP_SMS_PER_HOUR_GLOBAL = 200
 MAX_OTP_EMAIL_PER_PRACTICE_PER_HOUR = 30
 MAX_OTP_EMAIL_PER_HOUR_GLOBAL = 200
+# One source must not be able to exhaust tenant/global alone (15m IP caps reset).
+MAX_OTP_SHARED_SMS_PER_IP_PER_HOUR = 6
+MAX_OTP_SHARED_EMAIL_PER_IP_PER_HOUR = 6
 OTP_SMS_BUDGET_WINDOW_SECONDS = 60 * 60
 OTP_EMAIL_BUDGET_WINDOW_SECONDS = 60 * 60
 # Billable OTP SMS: allowlist US + Canada geographic NPAs only (fail closed).
@@ -709,6 +712,16 @@ def _otp_send_email_account_key(account_id: str) -> str:
 
 
 _otp_send_email_practice_key = _otp_send_email_account_key
+
+
+def _otp_send_shared_sms_ip_key(client_ip: str) -> str:
+    """Per-IP contribution toward shared SMS (tenant/global) budgets."""
+    return f"otp_send_shared_sms_ip:{_normalize_client_ip(client_ip)}"
+
+
+def _otp_send_shared_email_ip_key(client_ip: str) -> str:
+    """Per-IP contribution toward shared email (tenant/global) budgets."""
+    return f"otp_send_shared_email_ip:{_normalize_client_ip(client_ip)}"
 
 
 def _otp_send_global_email_key() -> str:
@@ -1068,11 +1081,21 @@ def otp_send_blocked(
         if int(cache.get(key) or 0) >= MAX_OTP_SENDS:
             return True
     if challenge.get("is_sms"):
+        if (
+            int(cache.get(_otp_send_shared_sms_ip_key(ip)) or 0)
+            >= MAX_OTP_SHARED_SMS_PER_IP_PER_HOUR
+        ):
+            return True
         if int(cache.get(_otp_send_account_key(tenant)) or 0) >= MAX_OTP_SMS_PER_PRACTICE_PER_HOUR:
             return True
         if int(cache.get(_otp_send_global_sms_key()) or 0) >= MAX_OTP_SMS_PER_HOUR_GLOBAL:
             return True
     if challenge.get("is_email"):
+        if (
+            int(cache.get(_otp_send_shared_email_ip_key(ip)) or 0)
+            >= MAX_OTP_SHARED_EMAIL_PER_IP_PER_HOUR
+        ):
+            return True
         if (
             int(cache.get(_otp_send_email_account_key(tenant)) or 0)
             >= MAX_OTP_EMAIL_PER_PRACTICE_PER_HOUR
@@ -1081,6 +1104,57 @@ def otp_send_blocked(
         if int(cache.get(_otp_send_global_email_key()) or 0) >= MAX_OTP_EMAIL_PER_HOUR_GLOBAL:
             return True
     return False
+
+
+def _shared_otp_send_keys(
+    challenge: dict[str, Any],
+    *,
+    account_id: str,
+    client_ip: str,
+) -> list[str]:
+    """Tenant/global (+ per-IP shared contribution) keys reserved for a send."""
+    tenant = (account_id or "").strip()
+    ip = _normalize_client_ip(client_ip)
+    keys: list[str] = []
+    if challenge.get("is_sms"):
+        keys.extend(
+            (
+                _otp_send_account_key(tenant),
+                _otp_send_global_sms_key(),
+                _otp_send_shared_sms_ip_key(ip),
+            )
+        )
+    if challenge.get("is_email"):
+        keys.extend(
+            (
+                _otp_send_email_account_key(tenant),
+                _otp_send_global_email_key(),
+                _otp_send_shared_email_ip_key(ip),
+            )
+        )
+    return keys
+
+
+def release_otp_send_shared(
+    challenge: dict[str, Any],
+    *,
+    account_id: str = "",
+    client_ip: Optional[str] = None,
+    request=None,
+) -> None:
+    """
+    Refund tenant/global shared OTP budgets after CB_SendOTP fails.
+
+    Caller-scoped and recipient counters stay — only budgets that lock out
+    every patient of a tenant (or the platform) are given back when nothing
+    was actually delivered.
+    """
+    if request is not None and not client_ip:
+        client_ip = _client_ip_from_request(request)
+    for key in _shared_otp_send_keys(
+        challenge, account_id=account_id, client_ip=client_ip or "unknown"
+    ):
+        _decr_counter(key)
 
 
 def reserve_otp_send(
@@ -1099,6 +1173,10 @@ def reserve_otp_send(
     Shared budgets (recipient-wide, tenant account, global) are bumped only after
     those pass; if a shared cap then rejects, those shared units are refunded
     so a refused request cannot drain OTP for every tenant.
+
+    Per-IP hourly caps also bound how much of the shared tenant/global budgets
+    one source may consume. On CB_SendOTP failure, call release_otp_send_shared
+    so a failed delivery does not keep those shared units.
 
     account_id must be the Welcomeform accountId resolved from bot_id — never
     the client-supplied path practice label (practice= is a deprecated alias).
@@ -1136,6 +1214,8 @@ def reserve_otp_send(
         return False
 
     # 2) Shared scopes only after the caller cleared their own limits.
+    #    Per-IP shared contribution is part of this group so one source cannot
+    #    drain tenant/global alone by rotating fictitious recipients.
     shared_keys: list[str] = []
     recipient_key = _otp_send_recipient_global_key(challenge)
     recipient_hourly_key = _otp_send_recipient_hourly_key(challenge)
@@ -1148,18 +1228,26 @@ def reserve_otp_send(
 
     tenant_sms = 0
     global_sms = 0
+    shared_sms_ip = 0
     tenant_email = 0
     global_email = 0
+    shared_email_ip = 0
     if challenge.get("is_sms"):
+        sms_ip_key = _otp_send_shared_sms_ip_key(ip)
         sms_account_key = _otp_send_account_key(tenant)
         sms_global_key = _otp_send_global_sms_key()
+        shared_sms_ip = _bump_counter(sms_ip_key, OTP_SMS_BUDGET_WINDOW_SECONDS)
+        shared_keys.append(sms_ip_key)
         tenant_sms = _bump_counter(sms_account_key, OTP_SMS_BUDGET_WINDOW_SECONDS)
         shared_keys.append(sms_account_key)
         global_sms = _bump_counter(sms_global_key, OTP_SMS_BUDGET_WINDOW_SECONDS)
         shared_keys.append(sms_global_key)
     if challenge.get("is_email"):
+        email_ip_key = _otp_send_shared_email_ip_key(ip)
         email_account_key = _otp_send_email_account_key(tenant)
         email_global_key = _otp_send_global_email_key()
+        shared_email_ip = _bump_counter(email_ip_key, OTP_EMAIL_BUDGET_WINDOW_SECONDS)
+        shared_keys.append(email_ip_key)
         tenant_email = _bump_counter(
             email_account_key, OTP_EMAIL_BUDGET_WINDOW_SECONDS
         )
@@ -1173,14 +1261,16 @@ def reserve_otp_send(
         or (
             challenge.get("is_sms")
             and (
-                tenant_sms > MAX_OTP_SMS_PER_PRACTICE_PER_HOUR
+                shared_sms_ip > MAX_OTP_SHARED_SMS_PER_IP_PER_HOUR
+                or tenant_sms > MAX_OTP_SMS_PER_PRACTICE_PER_HOUR
                 or global_sms > MAX_OTP_SMS_PER_HOUR_GLOBAL
             )
         )
         or (
             challenge.get("is_email")
             and (
-                tenant_email > MAX_OTP_EMAIL_PER_PRACTICE_PER_HOUR
+                shared_email_ip > MAX_OTP_SHARED_EMAIL_PER_IP_PER_HOUR
+                or tenant_email > MAX_OTP_EMAIL_PER_PRACTICE_PER_HOUR
                 or global_email > MAX_OTP_EMAIL_PER_HOUR_GLOBAL
             )
         )

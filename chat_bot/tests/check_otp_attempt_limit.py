@@ -91,6 +91,8 @@ from chat_bot.Helper.verified_patient import (  # noqa: E402
     MAX_OTP_SENDS_PER_RECIPIENT,
     MAX_OTP_SENDS_PER_RECIPIENT_HOURLY,
     MAX_OTP_SENDS_PER_SESSION,
+    MAX_OTP_SHARED_EMAIL_PER_IP_PER_HOUR,
+    MAX_OTP_SHARED_SMS_PER_IP_PER_HOUR,
     MAX_OTP_SMS_PER_HOUR_GLOBAL,
     MAX_OTP_SMS_PER_PRACTICE_PER_HOUR,
     OTP_CODE_DIGITS,
@@ -107,12 +109,14 @@ from chat_bot.Helper.verified_patient import (  # noqa: E402
     _otp_send_practice_key,
     _otp_send_recipient_global_key,
     _otp_send_recipient_hourly_key,
+    _otp_send_shared_sms_ip_key,
     clear_otp_failures,
     generate_otp_code,
     get_otp_challenge,
     otp_code_is_well_formed,
     otp_recipient_key,
     otp_send_blocked,
+    release_otp_send_shared,
     remember_otp_challenge,
     reserve_otp_attempt,
     reserve_otp_send,
@@ -175,6 +179,9 @@ assert MAX_OTP_SMS_PER_PRACTICE_PER_HOUR >= MAX_OTP_SENDS
 assert MAX_OTP_SMS_PER_HOUR_GLOBAL >= MAX_OTP_SMS_PER_PRACTICE_PER_HOUR
 assert MAX_OTP_EMAIL_PER_PRACTICE_PER_HOUR >= MAX_OTP_SENDS
 assert MAX_OTP_EMAIL_PER_HOUR_GLOBAL >= MAX_OTP_EMAIL_PER_PRACTICE_PER_HOUR
+assert MAX_OTP_SHARED_SMS_PER_IP_PER_HOUR < MAX_OTP_SMS_PER_PRACTICE_PER_HOUR
+assert MAX_OTP_SHARED_EMAIL_PER_IP_PER_HOUR < MAX_OTP_EMAIL_PER_PRACTICE_PER_HOUR
+assert MAX_OTP_SHARED_SMS_PER_IP_PER_HOUR * 3 < MAX_OTP_SMS_PER_HOUR_GLOBAL
 assert MAX_OTP_SENDS_PER_RECIPIENT_HOURLY >= MAX_OTP_SENDS_PER_RECIPIENT
 assert MAX_OTP_RECIPIENT_GUESSES_HOURLY >= MAX_OTP_ATTEMPTS
 assert OTP_RECIPIENT_GUESSES_HOURLY_SECONDS <= 60 * 60
@@ -469,10 +476,10 @@ assert not reserve_otp_send(
     account_id="account-email",
 ), "FAIL: account email OTP budget missing"
 
-# Rotating recipients still hits the IP-wide send cap (SMS-pumping defence).
+# Rotating recipients on one IP hits the per-IP shared SMS cap (cannot drain tenant).
 _store.clear()
 _cache_data.clear()
-for i in range(MAX_OTP_SENDS_PER_IP):
+for i in range(MAX_OTP_SHARED_SMS_PER_IP_PER_HOUR):
     ch_i = {
         "is_sms": True,
         "is_email": False,
@@ -487,7 +494,9 @@ assert not reserve_otp_send(
     {"is_sms": True, "is_email": False, "phone": "2129998888", "email": ""},
     client_ip="203.0.113.88",
     account_id="account-b",
-), "FAIL: IP-wide OTP send cap missing"
+), "FAIL: per-IP shared SMS cap missing for rotating recipients"
+# Short-window IP cap still exists alongside the hourly shared contribution cap.
+assert MAX_OTP_SENDS_PER_IP >= MAX_OTP_SHARED_SMS_PER_IP_PER_HOUR
 
 # Blocked / high-cost SMS destinations must not consume a send slot.
 _store.clear()
@@ -528,6 +537,69 @@ assert not reserve_otp_send(
     account_id="account-budget",
     practice="brand-new-path-label",
 ), "FAIL: path practice label bypassed account SMS budget"
+
+# One IP must not be able to exhaust the tenant/global shared SMS budget alone.
+_store.clear()
+_cache_data.clear()
+for i in range(MAX_OTP_SHARED_SMS_PER_IP_PER_HOUR):
+    assert reserve_otp_send(
+        f"sess-ipshare-{i}",
+        {
+            "is_sms": True,
+            "is_email": False,
+            "phone": f"212300{i:04d}"[-10:],
+            "email": "",
+        },
+        client_ip="203.0.113.66",
+        account_id="account-ipshare",
+    ), i
+assert not reserve_otp_send(
+    "sess-ipshare-extra",
+    {"is_sms": True, "is_email": False, "phone": "2123009999", "email": ""},
+    client_ip="203.0.113.66",
+    account_id="account-ipshare",
+), "FAIL: one IP drained shared SMS beyond per-IP shared cap"
+assert (
+    int(_cache_data.get(_otp_send_account_key("account-ipshare")) or 0)
+    == MAX_OTP_SHARED_SMS_PER_IP_PER_HOUR
+), "FAIL: per-IP shared deny still burned tenant SMS budget"
+# A different IP can still use the remaining tenant budget.
+assert reserve_otp_send(
+    "sess-ipshare-other",
+    {"is_sms": True, "is_email": False, "phone": "2123010001", "email": ""},
+    client_ip="198.51.100.66",
+    account_id="account-ipshare",
+), "FAIL: other IP blocked after one source hit shared IP cap"
+
+# Failed CB_SendOTP must release tenant/global shared budgets.
+_store.clear()
+_cache_data.clear()
+fail_ch = {
+    "is_sms": True,
+    "is_email": False,
+    "phone": "2123020002",
+    "email": "",
+}
+assert reserve_otp_send(
+    "sess-fail-release",
+    fail_ch,
+    client_ip="203.0.113.77",
+    account_id="account-fail",
+)
+assert int(_cache_data.get(_otp_send_account_key("account-fail")) or 0) == 1
+assert int(_cache_data.get(_otp_send_global_sms_key()) or 0) == 1
+release_otp_send_shared(
+    fail_ch, account_id="account-fail", client_ip="203.0.113.77"
+)
+assert int(_cache_data.get(_otp_send_account_key("account-fail")) or 0) == 0, (
+    "FAIL: release_otp_send_shared did not refund tenant SMS budget"
+)
+assert int(_cache_data.get(_otp_send_global_sms_key()) or 0) == 0, (
+    "FAIL: release_otp_send_shared did not refund global SMS budget"
+)
+assert int(_cache_data.get(_otp_send_shared_sms_ip_key("203.0.113.77")) or 0) == 0, (
+    "FAIL: release_otp_send_shared did not refund per-IP shared contribution"
+)
 
 # Denied caller-scoped requests must not burn shared account/global/recipient budgets.
 _store.clear()
@@ -590,6 +662,7 @@ assert int(_cache_data.get(_otp_send_account_key("account-refund")) or 0) == 0, 
 src = (ROOT / "DataAccess" / "AppointmentDA.py").read_text(encoding="utf-8", errors="replace")
 send = src[src.find("def send_otp_api") : src.find("def validate_otp_api")]
 assert "reserve_otp_send" in send
+assert "release_otp_send_shared" in send
 assert "record_otp_send" not in send
 assert "request=request" in send
 assert send.find("reserve_otp_send(") < send.find('f"{base_url}CB_SendOTP"')
@@ -599,6 +672,8 @@ assert '"userOTP": ""' not in send and "'userOTP': ''" not in send
 assert "account_id=account_id" in send.replace(" ", "")
 assert send.find("accountId") < send.find("reserve_otp_send(")
 assert "practice=practice" not in send[send.find("reserve_otp_send") : send.find("reserve_otp_send") + 200]
+# Failed sends must refund shared tenant/global budgets.
+assert send.find("CB_SendOTP") < send.find("release_otp_send_shared")
 
 val_start = src.find("def validate_otp_api")
 val_end = src.find("\ndef ", val_start + 1)
@@ -628,10 +703,14 @@ assert "otp_send_sms_global" in code
 assert "otp_send_email_account:" in code
 assert "otp_send_email_practice:" not in code
 assert "otp_send_email_global" in code
+assert "otp_send_shared_sms_ip:" in code
+assert "otp_send_shared_email_ip:" in code
 assert "MAX_OTP_SENDS_PER_RECIPIENT" in code
+assert "MAX_OTP_SHARED_SMS_PER_IP_PER_HOUR" in code
 assert "MAX_OTP_RECIPIENT_GUESSES_HOURLY" in code
 assert "OTP_CODE_DIGITS" in code
 assert "def reserve_otp_send" in code
+assert "def release_otp_send_shared" in code
 assert "def _decr_counter" in code
 assert "def generate_otp_code" in code
 assert "def sms_destination_allowed" in code
@@ -646,6 +725,7 @@ fn = code[code.find("def reserve_otp_send") : code.find("def record_otp_send")]
 assert fn.find("_otp_send_session_key") < fn.find("_otp_send_recipient_global_key")
 assert fn.find("_otp_send_ip_global_key") < fn.find("_otp_send_recipient_hourly_key")
 assert fn.find("_otp_send_ip_global_key") < fn.find("_otp_send_account_key")
+assert fn.find("_otp_send_shared_sms_ip_key") < fn.find("_otp_send_account_key")
 assert "_decr_counter" in fn
 att = code[code.find("def reserve_otp_attempt") : code.find("def record_otp_failure")]
 assert att.find("_otp_recipient_ip_daily_key") < att.find(
@@ -657,5 +737,5 @@ assert att.find("_otp_code_failure_key") < att.find(
 assert "_decr_counter" in att
 print(
     "OK: OTP uses 6-digit keyspace + recipient send/guess caps + "
-    "account SMS/email budgets; recipient/shared budgets not burned on deny"
+    "account SMS/email budgets; per-IP shared caps + release on send fail"
 )

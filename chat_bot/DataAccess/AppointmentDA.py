@@ -36,6 +36,7 @@ from chat_bot.Helper.verified_patient import (
     reserve_otp_attempt,
     record_otp_failure,
     clear_otp_failures,
+    release_otp_send_shared,
     reserve_otp_send,
     sms_destination_allowed,
     bot_id_from_path,
@@ -466,12 +467,19 @@ def send_otp_api(request, session_id) -> JsonResponse:
         "recipientPhone": phone_number if is_sms else "",
     }
     
-    response = requests.post(
-        f"{base_url}CB_SendOTP",
-        json=payload,
-        headers=get_headers(token),
-        params={"PracticeName": account_id}
-    )
+    try:
+        response = requests.post(
+            f"{base_url}CB_SendOTP",
+            json=payload,
+            headers=get_headers(token),
+            params={"PracticeName": account_id}
+        )
+    except requests.exceptions.RequestException:
+        # Nothing delivered — do not keep tenant/global shared OTP budgets.
+        release_otp_send_shared(
+            send_challenge, account_id=account_id, request=request
+        )
+        raise
     # Record the single recipient this OTP was issued to — and the bot/account
     # that issued it so validate cannot re-point the credential label.
     if response.status_code == 200:
@@ -487,6 +495,11 @@ def send_otp_api(request, session_id) -> JsonResponse:
             )
         except ValueError as e:
             return JsonResponse({"error": str(e)}, status=400)
+    else:
+        # Failed send must not lock patients out of OTP for the tenant/platform.
+        release_otp_send_shared(
+            send_challenge, account_id=account_id, request=request
+        )
     
     # show_custom_message(f"Function call completed : send_otp_api || Response : {response.json()}")
     return JsonResponse({"response": response.json()})
