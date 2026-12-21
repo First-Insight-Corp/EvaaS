@@ -181,9 +181,19 @@ assert OTP_RECIPIENT_GUESSES_HOURLY_SECONDS <= 60 * 60
 assert OTP_CODE_DIGITS >= 6
 # Guess budget must stay far below 6-digit keyspace.
 assert MAX_OTP_RECIPIENT_GUESSES_HOURLY * 24 < 10 ** OTP_CODE_DIGITS // 100
-assert sms_destination_allowed("+15551234567")
+assert sms_destination_allowed("+12125551212"), "FAIL: US geographic NPA must be allowed"
+assert sms_destination_allowed("+14165551212"), "FAIL: Canada geographic NPA must be allowed"
+assert not sms_destination_allowed("+15551234567"), "FAIL: 555 must stay blocked"
 assert not sms_destination_allowed("+18005551212"), "FAIL: toll-free SMS must be blocked"
 assert not sms_destination_allowed("+18095551212"), "FAIL: high-cost NANP SMS must be blocked"
+# Allowlist must fail closed for Caribbean / territory overlays omitted from old denylist.
+for npa in ("658", "242", "246", "670", "671", "684", "876", "787", "939"):
+    assert not sms_destination_allowed(f"+1{npa}5551212"), (
+        f"FAIL: non-US/CA NANP {npa} must be blocked"
+    )
+assert not sms_destination_allowed("+19995551212"), (
+    "FAIL: unknown NPA must be fail-closed (allowlist)"
+)
 assert otp_code_is_well_formed(generate_otp_code())
 assert not otp_code_is_well_formed("1234")
 assert not otp_code_is_well_formed("1234567")
@@ -400,7 +410,7 @@ _cache_data.clear()
 send_ch = {
     "is_sms": True,
     "is_email": False,
-    "phone": "5551112222",
+    "phone": "2121112222",
     "email": "",
 }
 for _ in range(MAX_OTP_SENDS):
@@ -415,7 +425,7 @@ _cache_data.clear()
 send_victim = {
     "is_sms": True,
     "is_email": False,
-    "phone": "5553334444",
+    "phone": "2123334444",
     "email": "",
 }
 for i in range(MAX_OTP_SENDS_PER_RECIPIENT):
@@ -466,7 +476,7 @@ for i in range(MAX_OTP_SENDS_PER_IP):
     ch_i = {
         "is_sms": True,
         "is_email": False,
-        "phone": f"555000{i:04d}"[-10:],
+        "phone": f"212000{i:04d}"[-10:],
         "email": "",
     }
     assert reserve_otp_send(
@@ -474,7 +484,7 @@ for i in range(MAX_OTP_SENDS_PER_IP):
     ), i
 assert not reserve_otp_send(
     "sess-extra",
-    {"is_sms": True, "is_email": False, "phone": "5559998888", "email": ""},
+    {"is_sms": True, "is_email": False, "phone": "2129998888", "email": ""},
     client_ip="203.0.113.88",
     account_id="account-b",
 ), "FAIL: IP-wide OTP send cap missing"
@@ -498,7 +508,7 @@ for i in range(MAX_OTP_SMS_PER_PRACTICE_PER_HOUR):
         {
             "is_sms": True,
             "is_email": False,
-            "phone": f"555100{i:04d}"[-10:],
+            "phone": f"212100{i:04d}"[-10:],
             "email": "",
         },
         client_ip=f"198.51.100.{(i % 200) + 1}",
@@ -506,14 +516,14 @@ for i in range(MAX_OTP_SMS_PER_PRACTICE_PER_HOUR):
     ), i
 assert not reserve_otp_send(
     "sess-p-extra",
-    {"is_sms": True, "is_email": False, "phone": "5558887777", "email": ""},
+    {"is_sms": True, "is_email": False, "phone": "2128887777", "email": ""},
     client_ip="203.0.113.99",
     account_id="account-budget",
 ), "FAIL: account SMS budget missing"
 # Fresh path labels must not mint a fresh tenant SMS budget for the same account.
 assert not reserve_otp_send(
     "sess-p-relabel",
-    {"is_sms": True, "is_email": False, "phone": "5558886666", "email": ""},
+    {"is_sms": True, "is_email": False, "phone": "2128886666", "email": ""},
     client_ip="203.0.113.98",
     account_id="account-budget",
     practice="brand-new-path-label",
@@ -525,7 +535,7 @@ _cache_data.clear()
 shared_phone = {
     "is_sms": True,
     "is_email": False,
-    "phone": "5554443333",
+    "phone": "2124443333",
     "email": "",
 }
 # Exhaust this session's send budget (caller-scoped).
@@ -534,7 +544,7 @@ for i in range(MAX_OTP_SENDS_PER_SESSION):
     ch_sess = {
         "is_sms": True,
         "is_email": False,
-        "phone": f"555200{i:04d}"[-10:],
+        "phone": f"212200{i:04d}"[-10:],
         "email": "",
     }
     assert reserve_otp_send(
@@ -565,7 +575,7 @@ assert (_otp_send_recipient_hourly_key(shared_phone) not in _cache_data), (
 # Refund path: shared over-cap must restore shared counters.
 _store.clear()
 _cache_data.clear()
-pre = {"is_sms": True, "is_email": False, "phone": "5557776666", "email": ""}
+pre = {"is_sms": True, "is_email": False, "phone": "2127776666", "email": ""}
 _cache_data[_otp_send_recipient_global_key(pre)] = MAX_OTP_SENDS_PER_RECIPIENT
 assert not reserve_otp_send(
     "sess-refund", pre, client_ip="198.51.100.9", account_id="account-refund"
@@ -625,6 +635,10 @@ assert "def reserve_otp_send" in code
 assert "def _decr_counter" in code
 assert "def generate_otp_code" in code
 assert "def sms_destination_allowed" in code
+assert "_ALLOWED_US_CA_NANP_NPA" in code
+assert "_BLOCKED_NANP_NPA" not in code
+assert "in_ALLOWED_US_CA_NANP_NPA" in code.replace(" ", "")
+assert "_BLOCKED_NANP_NPA" not in code
 assert "otp_send_ip:" in code
 assert "clear_otp_challenge(session_id)" in code
 # Shared / recipient-wide budgets must not be bumped before caller-scoped checks.
