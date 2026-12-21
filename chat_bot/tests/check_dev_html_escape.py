@@ -121,6 +121,31 @@ def _assert_theme_escapes(dev: str, label: str) -> None:
         "const safeName = escapeHtml(name)" in dev
     )
 
+    # Appearance colours must be validated before style / HTML attribute use.
+    assert "safeCssColor(chatbotHeaderColour.value" in dev or "safeCssColor(headerColor" in dev, (
+        f"FAIL: {label} does not validate header appearance colour"
+    )
+    assert "safeCssColor(userMessageBackColor.value" in dev, (
+        f"FAIL: {label} handleFeedback / appearance must validate user message colour"
+    )
+    # Backend / LLM handoff and emergency text must be escaped before append.
+    assert "escapeHtml(handoffmsg.message" in dev, (
+        f"FAIL: {label} handoff message still appended raw"
+    )
+    assert re.search(
+        r"append_bot_message\(\s*escapeHtml\(\s*msg\.message",
+        dev,
+    ) or "escapeHtml(msg.message" in dev, (
+        f"FAIL: {label} emergency message still appended raw"
+    )
+    # Must not leave a live raw handoff append.
+    live = "\n".join(
+        ln for ln in dev.splitlines() if not ln.lstrip().startswith("//")
+    )
+    assert "append_bot_message(handoffmsg.message)" not in live, (
+        f"FAIL: {label} still appends raw handoffmsg.message"
+    )
+
 
 for theme_name in ("dev.html", "dev_7_oct.html"):
     path = TEMPLATES / theme_name
@@ -128,3 +153,17 @@ for theme_name in ("dev.html", "dev_7_oct.html"):
     theme = path.read_text(encoding="utf-8", errors="replace")
     _assert_theme_escapes(theme, theme_name)
     print(f"OK: {theme_name} escapes practice/backend strings before HTML insert")
+
+# home_practice must allowlist theme templates — never render arbitrary defaultTheme.
+views = (ROOT / "views.py").read_text(encoding="utf-8", errors="replace")
+assert "ALLOWED_CHATBOT_THEMES" in views, "FAIL: missing theme allow-list"
+assert "resolve_chatbot_theme" in views, "FAIL: missing resolve_chatbot_theme"
+hp = re.search(r"^def home_practice\(.*?\n(?=^def |\Z)", views, re.M | re.S)
+assert hp, "FAIL: missing home_practice"
+hp_body = "\n".join(
+    ln for ln in hp.group(0).splitlines() if not ln.lstrip().startswith("#")
+)
+assert "resolve_chatbot_theme(file_name)" in hp_body, (
+    "FAIL: home_practice still renders backend defaultTheme without allow-list"
+)
+print("OK: home_practice allow-lists chatbot theme templates")

@@ -1238,6 +1238,23 @@ def emergency_view(request):
     )
     return JsonResponse({"message": emergency_responses})
 
+# Only these widget templates have the output-encoding / URL+CSS validation fixes.
+# home_practice must not render an arbitrary defaultTheme string from the backend.
+ALLOWED_CHATBOT_THEMES = frozenset({"dev.html", "dev_7_oct.html"})
+DEFAULT_CHATBOT_THEME = "dev.html"
+
+
+def resolve_chatbot_theme(file_name) -> str:
+    """Map backend defaultTheme to a known, escaped widget template."""
+    name = str(file_name or "").strip().replace("\\", "/")
+    # Reject path traversal / nested paths — basename only.
+    if "/" in name:
+        name = name.rsplit("/", 1)[-1]
+    if name not in ALLOWED_CHATBOT_THEMES:
+        return DEFAULT_CHATBOT_THEME
+    return name
+
+
 def authenticate_practice(token, bot_id):
     url = f"{base_url}api/PracticeDetails/CB_CheckBotExists"
     # new_base = "https://welcomformdebug1.maximeyes.com/"
@@ -1612,7 +1629,8 @@ def home_practice(request, env, base, id):
             if not chatBotAvatarPath:
                 chatBotAvatarPath = 'https://prodaichatbotstorage.blob.core.windows.net/001-master/icons/AVATAR_NO%20BG.png'
 
-            
+            # Backend defaultTheme is not a free-form template path.
+            file_name = resolve_chatbot_theme(file_name)
             return render(request, f"{file_name}", {
                 # 'session_id': session_id,
                 'practice_id': id,

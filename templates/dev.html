@@ -7757,11 +7757,11 @@ Yes, but there is not guarantee if you get appointment or not.
       //   var doneTypingInterval1 = 90000; // 1.5 mins
       //   var doneTypingInterval2 = 90000; // 1.5 mins
 
-      var headerColor = chatbotHeaderColour.value;
-      var sendChatColor = sendMessageColor.value;
-      var chatColor = userMessageBackColor.value;
-      var botBackColor = chatBotMessageBackColor.value;
-      var chatbotBackColor = backColor.value;
+      var headerColor = safeCssColor(chatbotHeaderColour.value, "#013499");
+      var sendChatColor = safeCssColor(sendMessageColor.value, "#013499");
+      var chatColor = safeCssColor(userMessageBackColor.value, "#1a73e8");
+      var botBackColor = safeCssColor(chatBotMessageBackColor.value, "#fcfcfc");
+      var chatbotBackColor = safeCssColor(backColor.value, "#ffffff");
       // // Get the current time
       // var currentTime = new Date();
       // var hours = currentTime.getHours();
@@ -7776,7 +7776,7 @@ Yes, but there is not guarantee if you get appointment or not.
       // var formattedTime = hours + ':' + minutes + ' ' + ampm; // e.g., "2:30 PM"
       var formattedTime = getCurrentFormattedTime();
 
-      // Apply the colors to elements by modifying their style properties
+      // Apply only validated CSS colours (appearance settings are practice-admin controlled).
       document.querySelector(".card-header").style.backgroundColor = headerColor; // Change header background color
       document.querySelector(".send-btn").style.color = sendChatColor; // Change send button color
       document.querySelector(".restart-button").style.backgroundColor = chatColor; // Change send button color
@@ -9338,10 +9338,10 @@ Yes, but there is not guarantee if you get appointment or not.
 
     function handleFeedback(feedback) {
       // Update feedbackState
-      var chatColor = userMessageBackColor.value;
+      var chatColor = safeCssColor(userMessageBackColor.value, "#1a73e8");
       this.feedbackState = feedback;
       this.close();
-      var formattedTime = getCurrentFormattedTime();
+      var formattedTime = escapeHtml(getCurrentFormattedTime());
       //
       if (feedback == "like") {
         like_message = "user feedback: Like"
@@ -9444,9 +9444,9 @@ Yes, but there is not guarantee if you get appointment or not.
     function handleFeedback(feedback) {
       // Update feedbackState
       this.feedbackState = feedback;
-      var chatColor = userMessageBackColor.value;
+      var chatColor = safeCssColor(userMessageBackColor.value, "#1a73e8");
       this.close();
-      var formattedTime = getCurrentFormattedTime();
+      var formattedTime = escapeHtml(getCurrentFormattedTime());
       // Disable both feedback buttons
       $('.feedback-icons span').addClass('disabled');
       //
@@ -14205,7 +14205,7 @@ Yes, but there is not guarantee if you get appointment or not.
               this.close_model();
 
               var msg = await this.sendEmergencyMessage();
-              await append_bot_message(msg.message);
+              await append_bot_message(escapeHtml(msg.message == null ? "" : String(msg.message)));
               saveChats_Bot(msg);
             }
             else if (userIntentForChat.includes('hand_off_to_human')) {
@@ -14219,7 +14219,7 @@ Yes, but there is not guarantee if you get appointment or not.
               }
               else {
                 saveChats_Bot(handoffmsg.message);
-                append_bot_message(escapeHtml(handoffmsg.message));
+                append_bot_message(escapeHtml(handoffmsg.message == null ? "" : String(handoffmsg.message)));
               }
 
               this.close_model();
