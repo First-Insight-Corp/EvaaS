@@ -3350,7 +3350,20 @@ def chatbot_view(request):
             answer = answer if answer else response
         
         try:
-            # Define the mapping between input keys and UserProfile model keys
+            # Only these UserProfile columns may be written from model UserInfo.
+            # key_mapping.get(key, key) previously passed through arbitrary keys
+            # (including id / session_id) into update(**)/create(**).
+            userinfo_allowed_fields = frozenset({
+                'FirstName',
+                'LastName',
+                'DateOfBirth',
+                'PhoneNumber',
+                'Email',
+                'PreferredDateOrTime',
+                'location_selected',
+                'provider_selected',
+                'appointment_reason_selection',
+            })
             key_mapping = {
                 'first_name': 'FirstName',
                 'last_name': 'LastName',
@@ -3361,7 +3374,12 @@ def chatbot_view(request):
                 'location_selected': 'location_selected',
                 'provider_selected': 'provider_selected',
                 'appointment_reason_selection': 'appointment_reason_selection',
-                'currentAppointment': 'currentAppointment'
+                'FirstName': 'FirstName',
+                'LastName': 'LastName',
+                'DateOfBirth': 'DateOfBirth',
+                'PhoneNumber': 'PhoneNumber',
+                'Email': 'Email',
+                'PreferredDateOrTime': 'PreferredDateOrTime',
             }
 
             # Default value for null fields
@@ -3369,15 +3387,16 @@ def chatbot_view(request):
 
             if isinstance(user_info_dict, str):
                 user_info_dict = json.loads(user_info_dict)
+            if not isinstance(user_info_dict, dict):
+                user_info_dict = {}
 
             # Validate and normalize the input data
             log_event(path, "Normalization started", 2495, session_id)
             normalized_data = {}
             for key, value in user_info_dict.items():
-                # Map the input key to the UserProfile model key
-                actual_key = key_mapping.get(key, key)
-
-                # Check if value is None or null; replace with the default value
+                actual_key = key_mapping.get(key)
+                if actual_key is None or actual_key not in userinfo_allowed_fields:
+                    continue
                 if value is None:
                     normalized_data[actual_key] = default_value
                 else:
@@ -3385,14 +3404,13 @@ def chatbot_view(request):
 
             log_event(path, "Normalization completed", 2502, session_id)
 
-            # Update or create the user profile
+            # Update or create the user profile — session_id always from the visitor JWT.
             user_data = UserProfile.objects.filter(session_id=session_id)
             if user_data.exists():
-                # Update fields with normalized data
-                user_data.update(**normalized_data)
+                if normalized_data:
+                    user_data.update(**normalized_data)
                 log_event(path, "User profile updated", 2510, session_id)
             else:
-                # Create a new profile with normalized data
                 UserProfile.objects.create(session_id=session_id, **normalized_data)
                 log_event(path, "User profile created", 2512, session_id)
 
