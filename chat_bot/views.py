@@ -3031,8 +3031,13 @@ def mark_session_complete(request, session_guid, path, ip_address="", geo_locati
         return response.json()
 
     except requests.exceptions.RequestException as e:
-        error_logger.error(f"Session marking failed inside mark_session_complete: {e}")
-        return {"error": str(e)}
+        # Never return str(e) — requests exceptions embed the backend host/URL.
+        error_logger.error(
+            "Session marking failed inside mark_session_complete: %s",
+            type(e).__name__,
+            exc_info=True,
+        )
+        return {"error": "Failed to mark session complete."}
 
 
 
@@ -4971,9 +4976,16 @@ def upload_card(file_buffer):
         return response.json()  # Return parsed JSON response
 
     except requests.RequestException as e:
-        return {"error": f"Request failed: {e}"}
+        # Never return str(e) — requests exceptions name the extraction service URL.
+        error_logger.error(
+            "upload_card request failed: %s", type(e).__name__, exc_info=True
+        )
+        return {"error": "Card extraction failed."}
     except Exception as e:
-        return {"error": f"An unexpected error occurred: {e}"}
+        error_logger.error(
+            "upload_card unexpected error: %s", type(e).__name__, exc_info=True
+        )
+        return {"error": "Card extraction failed."}
 
 
 # @csrf_protect
@@ -5324,11 +5336,25 @@ def mark_session_complete_endpoint(request):
             is_session_complete=True
         )
 
+        if isinstance(result, dict) and result.get("error"):
+            # Opaque client message — do not forward backend exception text.
+            return JsonResponse(
+                {"status": "failed", "error": "Failed to mark session complete."},
+                status=500,
+            )
+
         return JsonResponse({"status": "success", "response": result})
 
     except Exception as e:
-        error_logger.error(f"Unexpected error in mark_session_complete_endpoint: {str(e)}")
-        return JsonResponse({"status": "failed", "error": str(e)}, status=500)
+        error_logger.error(
+            "Unexpected error in mark_session_complete_endpoint: %s",
+            type(e).__name__,
+            exc_info=True,
+        )
+        return JsonResponse(
+            {"status": "failed", "error": "Failed to mark session complete."},
+            status=500,
+        )
     
 
 
