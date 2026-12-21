@@ -6905,6 +6905,102 @@ Yes, but there is not guarantee if you get appointment or not.
       formatted = formatted.replace(/\*\*(.*?)\*\*/g, "<b>$1</b>");
       return formatted;
     }
+    // LLM / knowledge-base markdown is untrusted — only http(s) hrefs survive.
+    function safeMarkdownHref(url) {
+      var s = String(url == null ? "" : url).trim().replace(/[)\\\]\},.;]+$/g, "");
+      if (!/^https?:\/\//i.test(s)) return "";
+      return escapeHtml(s);
+    }
+    // Strip raw HTML / handlers / javascript: URLs from marked output before DOM insert.
+    function sanitizeBotHtml(dirty) {
+      var allowed = {
+        A: 1, B: 1, STRONG: 1, EM: 1, I: 1, BR: 1, P: 1, UL: 1, OL: 1, LI: 1,
+        CODE: 1, PRE: 1, SPAN: 1, DIV: 1, H1: 1, H2: 1, H3: 1, H4: 1,
+        BLOCKQUOTE: 1, HR: 1, TABLE: 1, THEAD: 1, TBODY: 1, TR: 1, TH: 1, TD: 1,
+        SMALL: 1, IMG: 1
+      };
+      var tpl = document.createElement("template");
+      tpl.innerHTML = String(dirty == null ? "" : dirty);
+      function walk(parent) {
+        var nodes = Array.prototype.slice.call(parent.childNodes || []);
+        for (var i = 0; i < nodes.length; i++) {
+          var child = nodes[i];
+          if (child.nodeType !== 1) continue;
+          var tag = child.tagName;
+          if (!allowed[tag]) {
+            while (child.firstChild) parent.insertBefore(child.firstChild, child);
+            parent.removeChild(child);
+            continue;
+          }
+          var attrs = Array.prototype.slice.call(child.attributes || []);
+          for (var j = 0; j < attrs.length; j++) {
+            var attr = attrs[j];
+            var name = attr.name.toLowerCase();
+            var val = String(attr.value || "").trim();
+            if (name.indexOf("on") === 0 || name === "style" || name === "srcdoc") {
+              child.removeAttribute(attr.name);
+              continue;
+            }
+            if (
+              name === "href" || name === "src" || name === "data-url" ||
+              name === "data-guide-link"
+            ) {
+              if (!/^(https?:|mailto:|#)/i.test(val)) {
+                child.removeAttribute(attr.name);
+              }
+              continue;
+            }
+            if (
+              name !== "class" && name !== "id" && name !== "title" && name !== "rel" &&
+              name !== "target" && name !== "alt" && name !== "data-start-time" &&
+              name !== "data-guide-id" && name !== "data-guide-name"
+            ) {
+              child.removeAttribute(attr.name);
+            }
+          }
+          if (tag === "A") {
+            child.setAttribute("rel", "noopener noreferrer");
+            if (!child.getAttribute("target")) child.setAttribute("target", "_blank");
+          }
+          walk(child);
+        }
+      }
+      walk(tpl.content);
+      return tpl.innerHTML;
+    }
+    function renderBotMarkdown(src) {
+      var renderer = new marked.Renderer();
+      renderer.link = function (href, title, text) {
+        var raw = String(href == null ? "" : href).trim().replace(/[)\\\]\},.;]+$/g, "");
+        var safeHref = safeMarkdownHref(raw);
+        var safeText = escapeHtml(text == null ? "" : text);
+        if (!safeHref) return safeText;
+        var isVideo = /youtube\.com|youtu\.be|vimeo\.com/i.test(raw);
+        if (isVideo) {
+          return (
+            '<a href="' + safeHref + '" class="video-link" data-url="' + safeHref +
+            '" target="_blank" rel="noopener noreferrer">' + safeText + "</a>"
+          );
+        }
+        return (
+          '<a href="' + safeHref + '" target="_blank" rel="noopener noreferrer">' +
+          safeText + "</a>"
+        );
+      };
+      renderer.image = function (href, title, text) {
+        var safeHref = safeMarkdownHref(href);
+        if (!safeHref) return escapeHtml(text == null ? "" : text);
+        return (
+          '<img src="' + safeHref + '" alt="' + escapeHtml(text == null ? "" : text) + '">'
+        );
+      };
+      // Drop raw HTML blocks embedded in markdown answers.
+      renderer.html = function () { return ""; };
+      marked.setOptions({ breaks: true, gfm: true, renderer: renderer });
+      return sanitizeBotHtml(marked.parse(String(src == null ? "" : src)));
+    }
+    window.sanitizeBotHtml = sanitizeBotHtml;
+    window.renderBotMarkdown = renderBotMarkdown;
     function append_apcoming_appointments(UpcomingAppointmentList, fullname) {
       var botBackColor = chatBotMessageBackColor.value;
       console.log(UpcomingAppointmentList);
@@ -8662,29 +8758,8 @@ Yes, but there is not guarantee if you get appointment or not.
 
                 feedback_initiated = 0;
 
-                const renderer = new marked.Renderer();
-
-                // Override link rendering
-                renderer.link = function (href, title, text) {
-                  const isVideo =
-                    href.includes("youtube.com") ||
-                    href.includes("youtu.be") ||
-                    href.includes("vimeo.com");
-
-                  if (isVideo) {
-                    return `<a href="${href}" class="video-link" data-url="${href}" target="_blank">${text}</a>`;
-                  } else {
-                    return `<a href="${href}" target="_blank" rel="noopener noreferrer">${text}</a>`;
-                  }
-                };
-
-                marked.setOptions({
-                  breaks: true,
-                  gfm: true,
-                  renderer: renderer
-                });
-
-                let html = marked.parse(response.response);
+                // Sanitize markdown → HTML (no raw HTML / javascript: links).
+                let html = renderBotMarkdown(response.response);
                 const markedTime = escapeHtml(
                   new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
                 );
