@@ -15353,79 +15353,132 @@ Yes, but there is not guarantee if you get appointment or not.
     // Store the current video URL globally
     let currentVideoUrl = '';
 
+    function _safeYoutubeId(id) {
+      id = String(id == null ? "" : id).trim();
+      return /^[A-Za-z0-9_-]{6,64}$/.test(id) ? id : "";
+    }
+    function _safeVimeoId(id) {
+      id = String(id == null ? "" : id).trim();
+      return /^[0-9]{6,14}$/.test(id) ? id : "";
+    }
+    function _safeVimeoHash(h) {
+      h = String(h == null ? "" : h).trim();
+      return /^[A-Za-z0-9]+$/.test(h) ? h : "";
+    }
+    function _safeStartSeconds(ts) {
+      if (ts == null || ts === "") return 0;
+      var s = String(ts).trim();
+      var parts = s.split(":");
+      var n;
+      if (parts.length === 3) {
+        n = Number(parts[0]) * 3600 + Number(parts[1]) * 60 + Number(parts[2]);
+      } else if (parts.length === 2) {
+        n = Number(parts[0]) * 60 + Number(parts[1]);
+      } else {
+        n = Number(s);
+      }
+      if (!isFinite(n) || n < 0) return 0;
+      return Math.floor(n);
+    }
+
     // Function to open the global modal with the selected video
     function openGlobalVideo(source) {
       const videoModal = document.getElementById('globalVideoModal');
-      const videoContainer = document.getElementById('globalVideoContainer'); // Wrapper for the iframe
+      const videoContainer = document.getElementById('globalVideoContainer');
       let embedUrl;
 
-      // Extract the file link and start time
-      const link = source.file_link;
-      const startTime = source.start_time.split(':').reduce((acc, time) => (60 * acc) + +time);
+      const rawLink = (source && source.file_link || "").trim();
+      const sanitizedLink = rawLink.replace(/[)\]\},.;]+$/g, "");
+      const startSeconds = _safeStartSeconds(source && source.start_time);
 
-      console.log('Video Source:', source);
-
-      // Construct the embed URL for Vimeo or YouTube
-      if (link.includes('vimeo.com')) {
-        // Vimeo
-        const videoId1 = link.split('/')[3];
-        const videoId2 = link.split('/').pop();
-        embedUrl = `https://player.vimeo.com/video/${videoId1}?h=${videoId2}&autoplay=1#t=${startTime}s`;
-      } else if (link.includes('youtu.be') || link.includes('youtube.com')) {
-        // YouTube
-        let videoId;
-        if (link.includes('youtu.be')) {
-          videoId = link.split('/').pop();
-        } else {
-          videoId = link.split('v=')[1];
-          const ampersandPosition = videoId.indexOf('&');
-          if (ampersandPosition !== -1) {
-            videoId = videoId.substring(0, ampersandPosition);
-          }
+      try {
+        const u = new URL(sanitizedLink);
+        if (u.protocol !== "https:" && u.protocol !== "http:") {
+          console.error("Unsupported video URL scheme");
+          return;
         }
-        embedUrl = `https://www.youtube.com/embed/${videoId}?autoplay=1&start=${startTime}`;
-      } else {
-        console.error('Unsupported video platform');
+        const host = String(u.hostname || "").toLowerCase();
+        if (host === "vimeo.com" || host === "www.vimeo.com" || host === "player.vimeo.com") {
+          let id = "";
+          let hash = "";
+          if (host === "player.vimeo.com") {
+            const segments = u.pathname.split("/").filter(Boolean);
+            id = _safeVimeoId(segments[1] || segments[0] || "");
+            hash = _safeVimeoHash(u.searchParams.get("h") || "");
+          } else {
+            const segments = u.pathname.split("/").filter(Boolean);
+            id = _safeVimeoId(segments[0] || "");
+            hash = _safeVimeoHash(segments[1] || u.searchParams.get("h") || "");
+          }
+          if (!id) {
+            console.error("Invalid Vimeo video id");
+            return;
+          }
+          const qs = new URLSearchParams();
+          if (hash) qs.set("h", hash);
+          qs.set("autoplay", "1");
+          embedUrl =
+            "https://player.vimeo.com/video/" + id + "?" + qs.toString() +
+            "#t=" + startSeconds + "s";
+        } else if (
+          host === "youtu.be" || host === "youtube.com" || host === "www.youtube.com" ||
+          host === "m.youtube.com" || host.endsWith(".youtube.com")
+        ) {
+          let videoId = "";
+          if (host === "youtu.be") {
+            videoId = _safeYoutubeId((u.pathname.split("/").filter(Boolean)[0]) || "");
+          } else {
+            videoId = _safeYoutubeId(u.searchParams.get("v") || "");
+          }
+          if (!videoId) {
+            console.error("Invalid YouTube video id");
+            return;
+          }
+          embedUrl =
+            "https://www.youtube.com/embed/" + videoId +
+            "?autoplay=1&start=" + startSeconds;
+        } else {
+          console.error("Unsupported video platform");
+          return;
+        }
+      } catch (e) {
+        console.error("Invalid video URL", sanitizedLink, e);
         return;
       }
 
-      // Update the video container with the iframe
-      videoContainer.style.position = 'relative';
-      videoContainer.style.width = '95%';
-      videoContainer.style.height = '35rem';
-      videoContainer.style.background = '#000';
+      // Build iframe via DOM — never assign attacker-influenced URLs into innerHTML.
+      videoContainer.style.position = "relative";
+      videoContainer.style.width = "95%";
+      videoContainer.style.height = "35rem";
+      videoContainer.style.background = "#000";
+      while (videoContainer.firstChild) {
+        videoContainer.removeChild(videoContainer.firstChild);
+      }
+      const closeBtn = document.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.setAttribute(
+        "style",
+        "position:absolute;top:-14px;right:-9px;border:none;background:transparent;cursor:pointer;z-index:1000;"
+      );
+      closeBtn.addEventListener("click", function () { closeGlobalVideo(); });
+      const closeImg = document.createElement("img");
+      closeImg.src =
+        "https://prodaichatbotstorage.blob.core.windows.net/001-master/icons/close-circle_svgrepo.com.png";
+      closeImg.alt = "Close Icon";
+      closeImg.style.maxWidth = "30px";
+      closeBtn.appendChild(closeImg);
+      const iframe = document.createElement("iframe");
+      iframe.style.width = "100%";
+      iframe.style.height = "100%";
+      iframe.setAttribute("frameborder", "0");
+      iframe.setAttribute("allow", "autoplay; encrypted-media");
+      iframe.setAttribute("allowfullscreen", "");
+      iframe.src = embedUrl;
+      videoContainer.appendChild(closeBtn);
+      videoContainer.appendChild(iframe);
 
-      videoContainer.innerHTML = `
-        <button
-            onclick="closeGlobalVideo()"
-            style="
-                position: absolute;
-                top: -14px;
-                right: -9px;
-                border: none;
-                background: transparent;
-                cursor: pointer;
-                z-index: 1000;
-            ">
-            <img
-                src="https://prodaichatbotstorage.blob.core.windows.net/001-master/icons/close-circle_svgrepo.com.png"
-                style="max-width: 30px;"
-                alt="Close Icon">
-        </button>
-        <iframe
-            style="width: 100%; height: 100%;"
-            src="${embedUrl}"
-            frameborder="0"
-            allow="autoplay; encrypted-media"
-            allowfullscreen>
-        </iframe>
-`;
-
-      // Store the current video URL
       currentVideoUrl = embedUrl;
-
-      // Show the modal
-      videoModal.style.display = 'flex';
+      videoModal.style.display = "flex";
     }
 
     // Function to close the global video modal

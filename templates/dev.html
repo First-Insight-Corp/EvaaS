@@ -15869,100 +15869,130 @@ window.addEventListener("message", (event) => {
     // Store the current video URL globally
     let currentVideoUrl = '';
 
+    function _safeYoutubeId(id) {
+      id = String(id == null ? "" : id).trim();
+      return /^[A-Za-z0-9_-]{6,64}$/.test(id) ? id : "";
+    }
+    function _safeVimeoId(id) {
+      id = String(id == null ? "" : id).trim();
+      return /^[0-9]{6,14}$/.test(id) ? id : "";
+    }
+    function _safeVimeoHash(h) {
+      h = String(h == null ? "" : h).trim();
+      return /^[A-Za-z0-9]+$/.test(h) ? h : "";
+    }
+    function _safeStartSeconds(ts) {
+      if (ts == null || ts === "") return 0;
+      var s = String(ts).trim();
+      var parts = s.split(":");
+      var n;
+      if (parts.length === 3) {
+        n = Number(parts[0]) * 3600 + Number(parts[1]) * 60 + Number(parts[2]);
+      } else if (parts.length === 2) {
+        n = Number(parts[0]) * 60 + Number(parts[1]);
+      } else {
+        n = Number(s);
+      }
+      if (!isFinite(n) || n < 0) return 0;
+      return Math.floor(n);
+    }
+
     // Function to open the global modal with the selected video
     function openGlobalVideo(source) {
       const videoModal = document.getElementById('globalVideoModal');
       const videoContainer = document.getElementById('globalVideoContainer');
       let embedUrl;
 
-      const rawLink = (source.file_link || '').trim();
+      const rawLink = (source && source.file_link || '').trim();
       const sanitizedLink = rawLink.replace(/[)\]\},.;]+$/g, '');
+      const startSeconds = _safeStartSeconds(source && source.start_time);
 
-      function parseStartSeconds(ts) {
-        if (!ts) return 0;
-        const parts = ts.split(':').map(Number);
-        if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
-        if (parts.length === 2) return parts[0] * 60 + parts[1];
-        const n = Number(ts);
-        return isNaN(n) ? 0 : n;
-      }
-
-      const startSeconds = parseStartSeconds(source.start_time);
-
-      if (sanitizedLink.includes('vimeo.com')) {
-        try {
-          const u = new URL(sanitizedLink);
-          let id = '';
-          let hash = '';
-
-          if (u.hostname === 'player.vimeo.com') {
-            const segments = u.pathname.split('/').filter(Boolean);
-            id = segments[1] || segments[0] || '';
-            hash = u.searchParams.get('h') || '';
-          } else {
-            const segments = u.pathname.split('/').filter(Boolean);
-            id = segments[0] || '';
-            hash = segments[1] || u.searchParams.get('h') || '';
-          }
-
-          const base = `https://player.vimeo.com/video/${id}`;
-          const qs = [];
-          if (hash) qs.push(`h=${hash}`);
-          qs.push('autoplay=1');
-          const query = qs.length ? `?${qs.join('&')}` : '';
-          embedUrl = `${base}${query}#t=${startSeconds}s`;
-        } catch (e) {
-          console.error('Invalid Vimeo URL', sanitizedLink, e);
+      try {
+        const u = new URL(sanitizedLink);
+        if (u.protocol !== "https:" && u.protocol !== "http:") {
+          console.error("Unsupported video URL scheme");
           return;
         }
-      } else if (sanitizedLink.includes('youtu.be') || sanitizedLink.includes('youtube.com')) {
-        try {
-          const u = new URL(sanitizedLink);
-          let videoId = '';
-          if (u.hostname.includes('youtu.be')) {
-            const segments = u.pathname.split('/').filter(Boolean);
-            videoId = segments[0] || '';
+        // Platform from hostname only — never substring-match the whole URL
+        // (attacker-controlled query values must not flip platform detection).
+        const host = String(u.hostname || "").toLowerCase();
+        if (host === "vimeo.com" || host === "www.vimeo.com" || host === "player.vimeo.com") {
+          let id = "";
+          let hash = "";
+          if (host === "player.vimeo.com") {
+            const segments = u.pathname.split("/").filter(Boolean);
+            id = _safeVimeoId(segments[1] || segments[0] || "");
+            hash = _safeVimeoHash(u.searchParams.get("h") || "");
           } else {
-            videoId = u.searchParams.get('v') || '';
+            const segments = u.pathname.split("/").filter(Boolean);
+            id = _safeVimeoId(segments[0] || "");
+            hash = _safeVimeoHash(segments[1] || u.searchParams.get("h") || "");
           }
-          embedUrl = `https://www.youtube.com/embed/${videoId}?autoplay=1&start=${startSeconds}`;
-        } catch (e) {
-          console.error('Invalid YouTube URL', sanitizedLink, e);
+          if (!id) {
+            console.error("Invalid Vimeo video id");
+            return;
+          }
+          const qs = new URLSearchParams();
+          if (hash) qs.set("h", hash);
+          qs.set("autoplay", "1");
+          embedUrl =
+            "https://player.vimeo.com/video/" + id + "?" + qs.toString() +
+            "#t=" + startSeconds + "s";
+        } else if (
+          host === "youtu.be" || host === "youtube.com" || host === "www.youtube.com" ||
+          host === "m.youtube.com" || host.endsWith(".youtube.com")
+        ) {
+          let videoId = "";
+          if (host === "youtu.be") {
+            videoId = _safeYoutubeId((u.pathname.split("/").filter(Boolean)[0]) || "");
+          } else {
+            videoId = _safeYoutubeId(u.searchParams.get("v") || "");
+          }
+          if (!videoId) {
+            console.error("Invalid YouTube video id");
+            return;
+          }
+          embedUrl =
+            "https://www.youtube.com/embed/" + videoId +
+            "?autoplay=1&start=" + startSeconds;
+        } else {
+          console.error("Unsupported video platform");
           return;
         }
-      } else {
-        console.error('Unsupported video platform');
+      } catch (e) {
+        console.error("Invalid video URL", sanitizedLink, e);
         return;
       }
 
-      // Update the video container with the iframe
+      // Build iframe via DOM — never assign attacker-influenced URLs into innerHTML.
       videoContainer.style.position = 'relative';
       videoContainer.style.width = '95%';
       videoContainer.style.height = '35rem';
       videoContainer.style.background = '#000';
-
-      videoContainer.innerHTML = `
-        <button
-            onclick="closeGlobalVideo()"
-            style="
-                position: absolute;
-                top: -14px;
-                right: -9px;
-                border: none;
-                background: transparent;
-                cursor: pointer;
-                z-index: 1000;
-            ">
-            <span class="material-symbols-outlined" style="color: #fff;">cancel</span>
-        </button>
-        <iframe
-            style="width: 100%; height: 100%;"
-            src="${embedUrl}"
-            frameborder="0"
-            allow="autoplay; encrypted-media"
-            allowfullscreen>
-        </iframe>
-`;
+      while (videoContainer.firstChild) {
+        videoContainer.removeChild(videoContainer.firstChild);
+      }
+      const closeBtn = document.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.setAttribute(
+        "style",
+        "position:absolute;top:-14px;right:-9px;border:none;background:transparent;cursor:pointer;z-index:1000;"
+      );
+      closeBtn.addEventListener("click", function () { closeGlobalVideo(); });
+      const closeIcon = document.createElement("span");
+      closeIcon.className = "material-symbols-outlined";
+      closeIcon.style.color = "#fff";
+      closeIcon.textContent = "cancel";
+      closeBtn.appendChild(closeIcon);
+      const iframe = document.createElement("iframe");
+      iframe.style.width = "100%";
+      iframe.style.height = "100%";
+      iframe.setAttribute("frameborder", "0");
+      iframe.setAttribute("allow", "autoplay; encrypted-media");
+      iframe.setAttribute("allowfullscreen", "");
+      iframe.src = embedUrl;
+      videoContainer.appendChild(closeBtn);
+      videoContainer.appendChild(iframe);
 
       // Store the current video URL
       currentVideoUrl = embedUrl;
