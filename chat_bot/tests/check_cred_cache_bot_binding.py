@@ -6,13 +6,19 @@ src = (Path(__file__).resolve().parents[1] / "views.py").read_text(
 )
 start = src.find("def get_auth_maximEyes_credentials")
 assert start != -1
-chunk = src[start : start + 1800]
+chunk = src[start : start + 3500]
 checks = [
-    "practices_bot_bindings" in chunk,
-    "bot_mismatch" in chunk or "bot_bindings.get(practice) != bot_id" in chunk,
+    "PRACTICES_BOT_BINDINGS_KEY" in src or "practices_bot_bindings" in chunk,
+    "bot_id not in practices_dictionary" in chunk
+    or "cache_miss = bot_id not in" in chunk,
+    "binding_stale" in chunk or "bot_bindings.get(practice) != bot_id" in chunk,
     "CRED:" not in chunk,
     "DICT BEFORE" not in chunk,
+    # Must not store a full vendor-list copy under the practice label.
+    "_bounded_practice_cache(\n                    practices_dictionary,\n                    practice,"
+    not in chunk.replace("\r\n", "\n"),
 ]
 if not all(checks):
     raise SystemExit(f"FAIL: get_auth_maximEyes_credentials still unsafe: {checks}")
-print("OK: credential cache binds practice→bot_id and avoids logging raw creds")
+assert "_vendor_list_for_practice" in src
+print("OK: credential cache stores by bot_id; practice labels are thin aliases")

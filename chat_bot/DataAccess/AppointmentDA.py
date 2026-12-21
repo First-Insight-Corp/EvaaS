@@ -63,12 +63,18 @@ def get_practice_info(request, path: str, session_id) -> tuple:
     """Get practice information and token"""
     practice = path.split('/')[-2]
     token = get_welcomeform_token(practice, request, session_id)
-    
-    practices_dictionary = redis_get(session_id, 'practices_dictionary')
+
+    # Credentials are keyed by bot_id; resolve via practice→bot binding.
+    from chat_bot.views import _vendor_list_for_practice
+
+    vendor_list = _vendor_list_for_practice(session_id, practice) or []
     practice_name = next(
-        (val["accountId"] for val in practices_dictionary[practice] 
-         if val["vendorName"] == "WelcomeformAPI"),
-        None
+        (
+            val["accountId"]
+            for val in vendor_list
+            if val.get("vendorName") == "WelcomeformAPI"
+        ),
+        None,
     )
     return practice, token, practice_name
 

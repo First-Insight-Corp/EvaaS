@@ -291,7 +291,11 @@ from chat_bot.get_practices import PracticeDetails
 
 # Shared landing-page credential cache must not grow from attacker-chosen path labels.
 _PATH_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+# Credentials are keyed by bot_id only (vendor list depends on BotID, not the
+# URL practice label). Bindings map label→bot_id and stay small.
 MAX_PRACTICES_DICTIONARY_ENTRIES = 8
+MAX_PRACTICE_BOT_BINDINGS = 16
+PRACTICES_BOT_BINDINGS_KEY = "practices_bot_bindings"
 
 
 def _safe_path_segment(raw: str, *, name: str) -> str:
@@ -302,24 +306,47 @@ def _safe_path_segment(raw: str, *, name: str) -> str:
 
 
 def _bounded_practice_cache(
-    existing: dict, key: str, value, *, replace_all: bool
+    existing: dict, key: str, value, *, replace_all: bool, max_entries: int = None
 ) -> dict:
-    """Return a size-bounded practices_dictionary update."""
+    """Return a size-bounded dict update (evict other keys first)."""
+    limit = MAX_PRACTICES_DICTIONARY_ENTRIES if max_entries is None else max_entries
     if replace_all:
-        # Page-bootstrap Redis slot is shared: one practice entry only.
+        # Page-bootstrap Redis slot is shared: one entry only.
         return {key: value}
     out = dict(existing or {})
     out[key] = value
-    if len(out) <= MAX_PRACTICES_DICTIONARY_ENTRIES:
+    if len(out) <= limit:
         return out
-    # Evict other keys first so the current practice always fits.
+    # Evict other keys first so the current key always fits.
     for stale in list(out.keys()):
         if stale == key:
             continue
         del out[stale]
-        if len(out) <= MAX_PRACTICES_DICTIONARY_ENTRIES:
+        if len(out) <= limit:
             break
     return out
+
+
+def _vendor_list_for_practice(session_id, practice):
+    """
+    Resolve vendor-credential list for a URL practice label.
+
+    Credentials live under bot_id; practice labels are thin aliases only.
+    Legacy practice-keyed entries are still accepted for in-flight sessions.
+    """
+    practices_dictionary = redis_get(session_id, "practices_dictionary") or {}
+    if not isinstance(practices_dictionary, dict):
+        return None
+    bindings = redis_get(session_id, PRACTICES_BOT_BINDINGS_KEY) or {}
+    bot_id = None
+    if isinstance(bindings, dict):
+        bot_id = bindings.get(practice)
+    if bot_id and bot_id in practices_dictionary:
+        return practices_dictionary[bot_id]
+    # Legacy: credentials stored under the practice label itself.
+    if practice in practices_dictionary:
+        return practices_dictionary[practice]
+    return None
 
 
 def get_auth_maximEyes_credentials(session_id, path, request):
@@ -328,14 +355,13 @@ def get_auth_maximEyes_credentials(session_id, path, request):
         raise ValueError("Path must include practice and bot segments")
     practice = _safe_path_segment(parts[-2], name="practice")
     bot_id = _safe_path_segment(parts[-1], name="bot_id")
-    bindings_key = "practices_bot_bindings"
 
     try:
         from chat_bot.Helper.verified_patient import get_verified_identity
         from chat_bot.Helper.verified_patient import is_page_bootstrap_session
 
         practices_dictionary = redis_get(session_id, "practices_dictionary") or {}
-        bot_bindings = redis_get(session_id, bindings_key) or {}
+        bot_bindings = redis_get(session_id, PRACTICES_BOT_BINDINGS_KEY) or {}
         bootstrap = is_page_bootstrap_session(session_id)
 
         identity = get_verified_identity(session_id) or {}
@@ -358,16 +384,15 @@ def get_auth_maximEyes_credentials(session_id, path, request):
             )
             raise PermissionError("OTP identity is bound to a different practice bot")
 
-        # Cache is keyed by the URL base segment (practice), but credentials are
-        # fetched for bot_id. Reject a hit unless it was stored for this bot.
-        cache_miss = practice not in practices_dictionary
-        bot_mismatch = bot_bindings.get(practice) != bot_id
-        if cache_miss or bot_mismatch:
+        # Vendor credentials depend only on bot_id — never duplicate the list
+        # under each client-supplied practice label (unbounded memory/Redis).
+        cache_miss = bot_id not in practices_dictionary
+        binding_stale = bot_bindings.get(practice) != bot_id
+        if cache_miss:
             api_logger.info(
-                "Fetching practice credentials bot_id=%s practice=%s reason=%s",
+                "Fetching practice credentials bot_id=%s practice=%s reason=missing",
                 bot_id,
                 practice,
-                "missing" if cache_miss else "bot_mismatch",
             )
             status, cred = get_practice_credentials(bot_id)
 
@@ -375,23 +400,27 @@ def get_auth_maximEyes_credentials(session_id, path, request):
                 prac_obj = PracticeDetails(cred).l
                 practices_dictionary = _bounded_practice_cache(
                     practices_dictionary,
-                    practice,
+                    bot_id,
                     prac_obj,
                     replace_all=bootstrap,
                 )
-                bot_bindings = _bounded_practice_cache(
-                    bot_bindings,
-                    practice,
-                    bot_id,
-                    replace_all=bootstrap,
-                )
                 redis_set(session_id, "practices_dictionary", practices_dictionary)
-                redis_set(session_id, bindings_key, bot_bindings)
             else:
                 # Do not log raw credential payloads.
                 error_logger.error(
                     "Credentials fetch failed: status=%s bot_id=%s", status, bot_id
                 )
+
+        if binding_stale or cache_miss:
+            # Thin practice→bot_id alias only (no credential payload copy).
+            bot_bindings = _bounded_practice_cache(
+                bot_bindings,
+                practice,
+                bot_id,
+                replace_all=bootstrap,
+                max_entries=MAX_PRACTICE_BOT_BINDINGS,
+            )
+            redis_set(session_id, PRACTICES_BOT_BINDINGS_KEY, bot_bindings)
 
         return get_practice_token(session_id, practice, request)
 
@@ -2931,11 +2960,11 @@ def get_practice_token(session_id, practice, request) -> str:
     from chat_bot.Helper.verified_patient import credentials_match_verified_identity
 
     auth_url = f"{base_url}Authenticate"
-    practices_dictionary = redis_get(session_id, 'practices_dictionary')
+    vendor_list = _vendor_list_for_practice(session_id, practice)
 
     auth_payload = None
     try:
-        for val in practices_dictionary[f'{practice}']:
+        for val in vendor_list or []:
             if val["vendorName"] == "WelcomeformAPI":
                 auth_payload = val
                 break 
@@ -2976,17 +3005,17 @@ def get_welcomeform_token(practice, request, session_id) -> str:
 
     auth_url = f"{base_url}Authenticate"
 
-    dictv = redis_get(session_id, 'practices_dictionary')
+    vendor_list = _vendor_list_for_practice(session_id, practice)
 
     api_logger.info("Resolving welcomeform token for practice=%s session=%s", practice, session_id)
 
-    if not dictv or practice not in dictv:
-        error_logger.error("practices_dictionary is EMPTY or missing practice")
+    if not vendor_list:
+        error_logger.error("practices_dictionary is EMPTY or missing practice/bot binding")
         return None
 
     auth_payload = None
 
-    for val in dictv[practice]:
+    for val in vendor_list:
         if val["vendorName"] == "WelcomeformAPI":
             auth_payload = val
             break
