@@ -4813,10 +4813,17 @@ def sync_insurance_data(request):
         return JsonResponse({"error": "OTP verification required."}, status=403)
 
     wfm_id = data.get("welcomeform_Insurace_Data_ID", 0)
-    if str(wfm_id) not in ("0", "", "None", "null") and wfm_id is not None:
-        from chat_bot.DataAccess.AppointmentDA import _insurance_id_belongs_to_customer
-        if not _insurance_id_belongs_to_customer(token, bound_customer_id, wfm_id):
-            return JsonResponse({"error": "Not authorized for this insurance record."}, status=403)
+    company_rel_id = data.get("customeR_INS_COMPANY_REL_ID", 0)
+    # Non-zero WelcomeForm / MaximEyes rel ids must belong to the OTP customer —
+    # never forward a client-chosen REL_ID that could overwrite another policy.
+    from chat_bot.DataAccess.AppointmentDA import insurance_sync_ids_belong_to_customer
+    if not insurance_sync_ids_belong_to_customer(
+        token,
+        bound_customer_id,
+        wfm_insurance_id=wfm_id,
+        company_rel_id=company_rel_id,
+    ):
+        return JsonResponse({"error": "Not authorized for this insurance record."}, status=403)
     
     # Set up headers for API request
     headers = {
@@ -4850,7 +4857,7 @@ def sync_insurance_data(request):
         "reviewedDate": str(data.get('reviewedDate', "")),
         "is_Processed": data.get('is_Processed', False),  # Boolean value remains as bool
         "pt_customerID": str(bound_customer_id),
-        "customeR_INS_COMPANY_REL_ID": str(data.get('customeR_INS_COMPANY_REL_ID', 0)),  # Default to 0
+        "customeR_INS_COMPANY_REL_ID": str(company_rel_id or 0),
         "isSelfPayObject": data.get('isSelfPayObject', False),  # Boolean value remains as bool
         "selfPay": data.get('selfPay', False),  # Boolean value remains as bool
         "selfPaySince": str(data.get('selfPaySince', "")),  # Default timestamp as string

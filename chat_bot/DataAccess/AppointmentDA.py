@@ -830,8 +830,28 @@ def cancel_appointment_api(request, session_id) -> Dict[str, Any]:
 
 
 
-def _insurance_id_belongs_to_customer(token: str, customer_id: Any, wfm_insurance_id: Any) -> bool:
-    """Confirm the WelcomeForm insurance row is listed for the OTP-bound customer."""
+_WFM_INSURANCE_ID_KEYS = (
+    "welcomeform_Insurace_Data_ID",
+    "welcomeform_Insurance_Data_ID",
+    "wfmInsuranceId",
+    "WFMInsuranceId",
+    "id",
+)
+_INSURANCE_COMPANY_REL_ID_KEYS = (
+    "customeR_INS_COMPANY_REL_ID",
+    "customer_INS_COMPANY_REL_ID",
+    "customerInsCompanyRelId",
+    "CustomerInsCompanyRelId",
+    "CUSTOMER_INS_COMPANY_REL_ID",
+)
+
+
+def _insurance_id_is_unset(value: Any) -> bool:
+    return value is None or str(value).strip() in ("", "0", "None", "null")
+
+
+def _customer_insurance_rows(token: str, customer_id: Any) -> list:
+    """WelcomeForm insurance rows for the OTP-bound customer (fail closed)."""
     try:
         response = requests.get(
             f"{base_url}api/Insurance/CB_GetWelcomeFormInsuranceData?patientNumber={customer_id}",
@@ -839,26 +859,81 @@ def _insurance_id_belongs_to_customer(token: str, customer_id: Any, wfm_insuranc
             timeout=30,
         )
         if response.status_code != 200:
-            return False
+            return []
         rows = response.json()
-        if not isinstance(rows, list):
-            return False
-        target = str(wfm_insurance_id)
-        for item in rows:
-            if not isinstance(item, dict):
-                continue
-            for key in (
-                "welcomeform_Insurace_Data_ID",
-                "welcomeform_Insurance_Data_ID",
-                "wfmInsuranceId",
-                "WFMInsuranceId",
-                "id",
-            ):
-                if key in item and str(item.get(key)) == target:
-                    return True
-        return False
+        return rows if isinstance(rows, list) else []
     except Exception:
+        return []
+
+
+def _row_has_insurance_id(item: dict, target: str, keys: tuple) -> bool:
+    for key in keys:
+        if key in item and str(item.get(key)) == target:
+            return True
+    return False
+
+
+def _insurance_id_belongs_to_customer(token: str, customer_id: Any, wfm_insurance_id: Any) -> bool:
+    """Confirm the WelcomeForm insurance row is listed for the OTP-bound customer."""
+    if _insurance_id_is_unset(wfm_insurance_id):
         return False
+    target = str(wfm_insurance_id)
+    for item in _customer_insurance_rows(token, customer_id):
+        if isinstance(item, dict) and _row_has_insurance_id(
+            item, target, _WFM_INSURANCE_ID_KEYS
+        ):
+            return True
+    return False
+
+
+def _insurance_rel_id_belongs_to_customer(
+    token: str, customer_id: Any, company_rel_id: Any
+) -> bool:
+    """Confirm MaximEyes customeR_INS_COMPANY_REL_ID belongs to this customer."""
+    if _insurance_id_is_unset(company_rel_id):
+        return False
+    target = str(company_rel_id)
+    for item in _customer_insurance_rows(token, customer_id):
+        if isinstance(item, dict) and _row_has_insurance_id(
+            item, target, _INSURANCE_COMPANY_REL_ID_KEYS
+        ):
+            return True
+    return False
+
+
+def insurance_sync_ids_belong_to_customer(
+    token: str,
+    customer_id: Any,
+    *,
+    wfm_insurance_id: Any = None,
+    company_rel_id: Any = None,
+) -> bool:
+    """
+    Every non-zero insurance key in a sync payload must appear on this customer's
+    WelcomeForm list. Unset (0) ids mean "create" and do not need a match.
+    """
+    check_wfm = not _insurance_id_is_unset(wfm_insurance_id)
+    check_rel = not _insurance_id_is_unset(company_rel_id)
+    if not check_wfm and not check_rel:
+        return True
+    rows = _customer_insurance_rows(token, customer_id)
+    if check_wfm:
+        target = str(wfm_insurance_id)
+        if not any(
+            isinstance(item, dict)
+            and _row_has_insurance_id(item, target, _WFM_INSURANCE_ID_KEYS)
+            for item in rows
+        ):
+            return False
+    if check_rel:
+        target = str(company_rel_id)
+        if not any(
+            isinstance(item, dict)
+            and _row_has_insurance_id(item, target, _INSURANCE_COMPANY_REL_ID_KEYS)
+            for item in rows
+        ):
+            return False
+    return True
 
 
 @api_error_handler
