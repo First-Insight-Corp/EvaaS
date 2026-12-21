@@ -959,10 +959,13 @@ class LLMInterface:
             finally:
                 rag_tool_module.end_agent_turn()
 
+        # Do not use `with ThreadPoolExecutor`: its __exit__ calls shutdown(wait=True),
+        # which would block the HTTP worker until the agent finishes even after
+        # future.result(timeout=...) raises — defeating the wall-clock budget.
+        pool = ThreadPoolExecutor(max_workers=1)
         try:
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                future = pool.submit(_invoke_bounded)
-                result = future.result(timeout=MAX_AGENT_WALL_SECONDS)
+            future = pool.submit(_invoke_bounded)
+            result = future.result(timeout=MAX_AGENT_WALL_SECONDS)
         except FuturesTimeout:
             error_logger.error(
                 "Agent invoke exceeded wall-clock budget (%.1ss)",
@@ -978,6 +981,12 @@ class LLMInterface:
             )
             rag_tool_module.clear_last_rag_metadata()
             return _fallback, None, _token_values
+        finally:
+            # Return the request worker immediately; do not wait on a timed-out agent.
+            try:
+                pool.shutdown(wait=False, cancel_futures=True)
+            except TypeError:
+                pool.shutdown(wait=False)
 
         try:
             ai_responses = [msg.content for msg in result["messages"] if isinstance(msg, AIMessage)][-1]

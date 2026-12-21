@@ -41,6 +41,17 @@ assert "recursion_limit" in invoke_chunk, (
     "FAIL: agent_executor.invoke missing recursion_limit in call"
 )
 assert "FuturesTimeout" in live or "TimeoutError" in live
+# Context-manager ThreadPoolExecutor shuts down with wait=True and would block
+# the HTTP worker past MAX_AGENT_WALL_SECONDS when result() times out.
+assert "with ThreadPoolExecutor" not in live, (
+    "FAIL: with ThreadPoolExecutor waits for the agent after timeout"
+)
+assert "shutdown(wait=False" in live, (
+    "FAIL: agent pool must shutdown(wait=False) so timeout can end the request"
+)
+assert re.search(r"future\.result\(\s*timeout\s*=\s*MAX_AGENT_WALL_SECONDS\s*\)", live), (
+    "FAIL: future.result must use MAX_AGENT_WALL_SECONDS timeout"
+)
 
 rag_agent = (ROOT / "agent" / "rag_agent.py").read_text(
     encoding="utf-8", errors="replace"
