@@ -86,9 +86,11 @@ def generate_transcript(request):
                 }
             )
 
-    except Exception as e:
+    except Exception:
+        # Never return raw library / network exception text to clients.
         return JsonResponse(
-            {"status": "transcription failed", "error": str(e)}, status=500
+            {"status": "transcription failed", "error": "Transcription failed."},
+            status=500,
         )
     finally:
         if slot_held:

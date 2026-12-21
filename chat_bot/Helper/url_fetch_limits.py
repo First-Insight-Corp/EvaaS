@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ipaddress
+import logging
 import multiprocessing
 import socket
 import time
@@ -11,6 +12,37 @@ from urllib.parse import urlsplit, urlunsplit
 
 import requests
 from requests.adapters import HTTPAdapter
+
+logger = logging.getLogger(__name__)
+
+# Only these strings may cross the process boundary / reach API clients.
+# Raw OS, urllib3, TLS, and peer-banner text must never be forwarded.
+_CLIENT_SAFE_DOWNLOAD_ERRORS = frozenset(
+    {
+        "Invalid audio link.",
+        "Only https audio links are allowed.",
+        "Audio link host is not allowed.",
+        "Audio link host could not be resolved.",
+        "Audio download timed out.",
+        "Failed to download audio file.",
+        "Compressed audio downloads are not allowed.",
+        "Audio file too large.",
+        "Audio download unavailable.",
+        "Audio download failed.",
+    }
+)
+_DEFAULT_DOWNLOAD_ERROR = "Audio download failed."
+
+
+def _client_safe_download_error(exc_or_msg: object) -> str:
+    """Map any exception / child payload to a curated client-safe message."""
+    if isinstance(exc_or_msg, BaseException):
+        text = str(exc_or_msg) if isinstance(exc_or_msg, ValueError) else ""
+    else:
+        text = str(exc_or_msg or "")
+    if text in _CLIENT_SAFE_DOWNLOAD_ERRORS:
+        return text
+    return _DEFAULT_DOWNLOAD_ERROR
 
 MAX_DOWNLOAD_BYTES = 15 * 1024 * 1024  # 15 MiB
 # Per-socket read/connect; overall wall clock is capped separately (slowloris).
@@ -313,8 +345,10 @@ def _download_worker(
         deadline = time.monotonic() + float(max_seconds)
         data = _download_body(target, deadline)
         conn.send(("ok", data))
-    except Exception as exc:  # noqa: BLE001 — surface message to parent
-        conn.send(("err", str(exc) or "Audio download failed."))
+    except Exception as exc:  # noqa: BLE001 — never forward raw OS/library text
+        # Log the real failure server-side; parent/clients get an allowlisted string.
+        logger.warning("audio download worker failed: %s", exc.__class__.__name__)
+        conn.send(("err", _client_safe_download_error(exc)))
     finally:
         try:
             conn.close()
@@ -405,7 +439,8 @@ def download_limited(url: str) -> bytes:
         if len(data) > MAX_DOWNLOAD_BYTES:
             raise ValueError("Audio file too large.")
         return data
-    raise ValueError(str(payload) or "Audio download failed.")
+    # Re-allowlist: child payloads are untrusted even from our own worker.
+    raise ValueError(_client_safe_download_error(payload))
 
 
 def _atomic_rate_bump(key: str, limit: int, window: int) -> bool:

@@ -63,6 +63,43 @@ assert "pinned_url" in limits
 # Must fetch the pinned IP URL, not re-resolve the caller-supplied hostname.
 assert "target.pinned_url" in limits
 assert "requests.get(" not in limits.replace("session.get(", "")
+# Child/parent must never forward raw OS / urllib3 / peer-banner text.
+assert "_client_safe_download_error" in limits
+assert "_CLIENT_SAFE_DOWNLOAD_ERRORS" in limits
+worker = limits[
+    limits.find("def _download_worker") : limits.find("def _kill_download_process")
+]
+assert "str(exc)" not in worker
+assert "_client_safe_download_error(exc)" in worker
+dl = limits[limits.find("def download_limited") : limits.find("def _atomic_rate_bump")]
+assert "raise ValueError(str(payload)" not in dl
+assert "_client_safe_download_error(payload)" in dl
+
+from chat_bot.Helper.url_fetch_limits import (  # noqa: E402
+    _CLIENT_SAFE_DOWNLOAD_ERRORS,
+    _client_safe_download_error,
+)
+
+assert _client_safe_download_error(ValueError("Audio file too large.")) == (
+    "Audio file too large."
+)
+assert _client_safe_download_error(
+    OSError(111, "Connection refused", "203.0.113.9")
+) == "Audio download failed."
+assert (
+    _client_safe_download_error(
+        "HTTPSConnectionPool(host='evil', port=443): Max retries exceeded "
+        "with url: / (Caused by NewConnectionError("
+        "\"<urllib3.connection.HTTPSConnection object at 0x1>: Failed to "
+        "establish a new connection: [Errno 111] Connection refused\"))"
+    )
+    == "Audio download failed."
+)
+assert (
+    _client_safe_download_error("SSH-2.0-OpenSSH_8.9p1 Ubuntu-3")
+    == "Audio download failed."
+)
+assert "Audio download failed." in _CLIENT_SAFE_DOWNLOAD_ERRORS
 
 src = (ROOT / "transcribe" / "transcribe.py").read_text(
     encoding="utf-8", errors="replace"
@@ -75,6 +112,13 @@ assert "ensure_audio_duration_allowed" in src
 assert "request=request" in src
 assert "429" in src
 assert "requests.get(audio_link" not in src
+# Outer handler must not echo exception text (library / network leaks).
+# ValueError from download_limited is allowlisted; only the catch-all is unsafe.
+except_all = src[src.rfind("except Exception") :]
+except_all = except_all[: except_all.find("finally")]
+assert "str(e)" not in except_all
+assert "Transcription failed." in src
+assert "except ValueError as e:" in src  # curated download/duration messages only
 
 # Behavioral: reminted visitor_ids still hit the IP budget; counter is atomic.
 from types import ModuleType  # noqa: E402
@@ -167,5 +211,5 @@ assert MAX_TRANSCRIPT_IN_FLIGHT_PER_VISITOR >= 1
 
 print(
     "OK: generate_transcript has auth, SSRF-safe fetch, wall-clock deadline, "
-    "in-flight + IP throttle"
+    "in-flight + IP throttle, client-safe download errors"
 )
