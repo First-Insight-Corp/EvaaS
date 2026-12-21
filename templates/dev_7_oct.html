@@ -6922,14 +6922,22 @@ Yes, but there is not guarantee if you get appointment or not.
       var tpl = document.createElement("template");
       tpl.innerHTML = String(dirty == null ? "" : dirty);
       function walk(parent) {
-        var nodes = Array.prototype.slice.call(parent.childNodes || []);
-        for (var i = 0; i < nodes.length; i++) {
-          var child = nodes[i];
-          if (child.nodeType !== 1) continue;
+        // Walk live child list (not a pre-snapshot) so nodes promoted out of
+        // disallowed wrappers are still visited and stripped.
+        var child = parent.firstChild;
+        while (child) {
+          var next = child.nextSibling;
+          if (child.nodeType !== 1) {
+            child = next;
+            continue;
+          }
           var tag = child.tagName;
           if (!allowed[tag]) {
+            // Resume at the first promoted child so nested bad tags/attrs are checked.
+            var resume = child.firstChild || next;
             while (child.firstChild) parent.insertBefore(child.firstChild, child);
             parent.removeChild(child);
+            child = resume;
             continue;
           }
           var attrs = Array.prototype.slice.call(child.attributes || []);
@@ -6963,6 +6971,7 @@ Yes, but there is not guarantee if you get appointment or not.
             if (!child.getAttribute("target")) child.setAttribute("target", "_blank");
           }
           walk(child);
+          child = next;
         }
       }
       walk(tpl.content);

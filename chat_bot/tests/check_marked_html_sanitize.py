@@ -24,6 +24,18 @@ for rel in ("templates/dev.html", "templates/dev_7_oct.html"):
     )
     assert "safeMarkdownHref" in live, f"FAIL: {rel} missing safeMarkdownHref"
 
+    # Unwrap must re-visit promoted children (pre-snapshot walk skips nested XSS).
+    san = live[
+        live.find("function sanitizeBotHtml") : live.find("function sanitizeBotHtml")
+        + 2800
+    ]
+    assert "Array.prototype.slice.call(parent.childNodes" not in san, (
+        f"FAIL: {rel} sanitizeBotHtml still snapshots children before unwrap"
+    )
+    assert "resume" in san and "child.firstChild||next" in san.replace(" ", ""), (
+        f"FAIL: {rel} sanitizeBotHtml must resume walk at unwrapped children"
+    )
+
     # Default send_message branch must not append raw marked.parse output.
     send_at = live.find("function send_message")
     assert send_at != -1, f"FAIL: {rel} missing send_message"
