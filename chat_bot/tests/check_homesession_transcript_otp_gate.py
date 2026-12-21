@@ -224,6 +224,28 @@ assert vp.identity_owns_backend_transcript(sid2, patient_c, bot), (
     "FAIL: first OTP on a fresh visitor cannot restore its own transcript"
 )
 
+# Pre-OTP CB_SaveChat must be recorded — otherwise the first OTP on this guest
+# JWT becomes owner of another visitor's unowned transcript (shared browser).
+sid_pre = "visitor-pre-otp-unowned-save"
+vp.mark_backend_transcript_owner(sid_pre, bot_id=bot)
+assert fake.get(sid_pre, vp.BACKEND_TRANSCRIPT_CONTAMINATED_KEY) not in (
+    None,
+    "",
+    0,
+    "0",
+), "FAIL: anonymous CB_SaveChat left no transcript authorship record"
+assert fake.get(sid_pre, vp.BACKEND_TRANSCRIPT_OWNER_KEY) is None, (
+    "FAIL: anonymous save stamped an OTP owner"
+)
+patient_d = _otp_on(sid_pre, "+15556667777")
+vp.mark_backend_transcript_owner(sid_pre, bot_id=bot)
+assert not vp.identity_owns_backend_transcript(sid_pre, patient_d, bot), (
+    "FAIL: first OTP after anonymous save claimed unowned transcript"
+)
+assert fake.get(sid_pre, vp.BACKEND_TRANSCRIPT_OWNER_KEY) is None, (
+    "FAIL: post-OTP save stamped ownership over pre-OTP messages"
+)
+
 # Expiry must contaminate so the next OTP on the same JWT cannot re-stamp.
 stale = dict(patient_c)
 stale["verified_at"] = time.time() - (vp.VERIFIED_IDENTITY_MAX_AGE_SECONDS + 10)

@@ -305,10 +305,15 @@ def mark_backend_transcript_owner(
     session_id: Optional[str], bot_id: Optional[str] = None
 ) -> None:
     """
-    Record that the current OTP identity authored backend chat for this visitor.
+    Record authorship after a successful CB_SaveChat for this visitor.
 
-    No-op once restore is blocked for this visitor_id — the last saver must not
-    inherit a MaximEyes transcript that still contains prior patients' messages.
+    - With a live OTP identity: stamp that identity as the continuous author.
+    - With no OTP identity: permanently block restore. MaximEyes already holds
+      unowned (pre-OTP) messages under the guest JWT; the next OTP must not
+      claim them by being the first identity to save.
+
+    No-op once restore is blocked — the last saver must not inherit a transcript
+    that still contains prior visitors' messages.
     """
     if not session_id or is_page_bootstrap_session(session_id):
         return
@@ -316,6 +321,9 @@ def mark_backend_transcript_owner(
         return
     identity = get_verified_identity(session_id)
     if not identity or not identity.get("identity_id"):
+        # Successful save without OTP — record unowned authorship so the first
+        # later OTP cannot become owner of messages it did not write.
+        invalidate_backend_transcript_restore(session_id)
         return
     if bot_id is not None and str(bot_id):
         if str(identity.get("bot_id") or "") != str(bot_id):
