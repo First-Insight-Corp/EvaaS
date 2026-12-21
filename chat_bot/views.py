@@ -4089,6 +4089,8 @@ def get_customer_id_from_details_for_evaas(request):
         verify_parent_assertion,
         user_guid_from_claims,
         bind_verified_bot_user,
+        practice_from_claims,
+        bot_id_from_claims,
     )
     from chat_bot.Helper.verified_patient import (
         bot_id_from_path,
@@ -4116,13 +4118,16 @@ def get_customer_id_from_details_for_evaas(request):
 
     # Gate: parent-signed assertion OR OTP-verified identity. Anonymous guests
     # must not create/lookup customers with practice credentials.
+    # Assertion must be bound to this service + practice/bot (not only signed).
     assertion = (
         data.get("parent_assertion")
         or data.get("assertion")
         or request.headers.get("X-Evaa-User-Assertion")
         or ""
     )
-    claims = verify_parent_assertion(assertion)
+    claims = verify_parent_assertion(
+        assertion, practice=practice, bot_id=bot_id
+    )
     verified_guid = user_guid_from_claims(claims) if claims else None
     otp_identity = get_verified_identity(session_id)
     otp_bound = get_otp_bound_lookup_fields(session_id, practice, bot_id=bot_id)
@@ -4135,9 +4140,12 @@ def get_customer_id_from_details_for_evaas(request):
 
     if verified_guid:
         bind_verified_bot_user(session_id, verified_guid)
+        # Act only on the practice/bot named in the signed assertion.
+        practice = practice_from_claims(claims) or practice
+        bot_id = bot_id_from_claims(claims) or bot_id
 
-    # Prefer OTP-proved demographics when available; otherwise parent-authenticated
-    # client fields (still gated by assertion above).
+    # Prefer OTP-proved demographics when available; otherwise demographics
+    # must come from the signed parent assertion — never the unsigned body alone.
     if otp_bound:
         first_name = otp_bound["first_name"]
         last_name = otp_bound["last_name"]
@@ -4145,21 +4153,49 @@ def get_customer_id_from_details_for_evaas(request):
         dob = otp_bound["dob"]
         phone_number = otp_bound["phone_number"]
         email = otp_bound["email"]
-    else:
-        first_name = str(data.get("first_name", "") or "")[:100]
-        last_name = str(data.get("last_name", "") or "")[:100]
-        middle_name = str(data.get("middle_name", "") or "")[:100]
-        dob = data.get("dob") or None
+        practice_person_type = str(
+            (claims or {}).get("practicePersonType")
+            or (claims or {}).get("practice_person_type")
+            or data.get("practice_person_type", "")
+            or ""
+        )[:64]
+        practice_business_id = (claims or {}).get("practiceBusinessId")
+        if practice_business_id is None:
+            practice_business_id = data.get("practiceBusinessId")
+    elif claims:
+        first_name = str(
+            claims.get("firstName") or claims.get("first_name") or ""
+        )[:100]
+        last_name = str(
+            claims.get("lastName") or claims.get("last_name") or ""
+        )[:100]
+        middle_name = str(
+            claims.get("middleName") or claims.get("middle_name") or ""
+        )[:100]
+        dob = claims.get("dob") or claims.get("dateOfBirth")
         if dob is not None:
             dob = str(dob)[:32]
-        phone_number = str(data.get("phone_number", "") or "")[:32]
-        email = str(data.get("email", "") or "")[:254]
-        claim_email = (claims or {}).get("email") if claims else None
-        if claim_email:
-            email = str(claim_email)[:254]
+        phone_number = str(
+            claims.get("phone") or claims.get("phone_number") or ""
+        )[:32]
+        email = str(claims.get("email") or "")[:254]
+        practice_person_type = str(
+            claims.get("practicePersonType")
+            or claims.get("practice_person_type")
+            or ""
+        )[:64]
+        practice_business_id = claims.get("practiceBusinessId")
+        if not (first_name and last_name and (phone_number or email)):
+            return JsonResponse(
+                {"error": "Parent assertion missing customer demographics."},
+                status=400,
+            )
+    else:
+        return JsonResponse(
+            {"error": "Verified parent assertion or OTP identity required."},
+            status=403,
+        )
 
-    practice_person_type = str(data.get("practice_person_type", "") or "")[:64]
-    practice_business_id = data.get("practiceBusinessId")
     try:
         practice_business_id = int(practice_business_id) if practice_business_id else None
     except (TypeError, ValueError):

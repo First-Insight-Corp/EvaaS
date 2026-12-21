@@ -40,5 +40,11 @@ if "BOT_USER_BINDING_MAX_AGE_SECONDS" not in code or "verified_at" not in code:
     raise SystemExit("FAIL: BotUserGuid binding missing absolute lifetime")
 if "clear_verified_bot_user" not in code:
     raise SystemExit("FAIL: clear_verified_bot_user missing")
+if "PARENT_ASSERTION_AUDIENCE" not in code or "jti" not in code:
+    raise SystemExit("FAIL: parent assertion missing audience/jti binding")
+if "practice=practice" not in chunk.replace(" ", "") and "practice=practice," not in chunk.replace(" ", ""):
+    # verify_parent_assertion(..., practice=practice, bot_id=bot_id)
+    if "practice=practice" not in chunk and "bot_id=bot_id" not in chunk:
+        raise SystemExit("FAIL: CreateOrGetCustomer does not bind assertion to practice/bot")
 
 print("OK: EVAA BotUserGuid requires parent-signed assertion")

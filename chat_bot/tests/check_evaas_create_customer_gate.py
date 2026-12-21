@@ -41,6 +41,20 @@ if gate_at < 0 or post_at < 0 or gate_at > post_at:
 else:
     print("OK: identity gate precedes CreateOrGetCustomer")
 
+# Parent assertion must be verified against the request practice/bot.
+if "practice=practice" not in body.replace(" ", "") or "bot_id=bot_id" not in body.replace(
+    " ", ""
+):
+    print("FAIL: verify_parent_assertion not bound to practice/bot")
+    fail = True
+else:
+    print("OK: parent assertion bound to practice/bot")
+if "Parent assertion missing customer demographics" not in body:
+    print("FAIL: parent path still allows unsigned-only demographics")
+    fail = True
+else:
+    print("OK: parent path requires assertion demographics")
+
 # Rate limit helper must exist.
 if "def create_customer_rate_limited" not in limits:
     print("FAIL: missing create_customer_rate_limited")
