@@ -17,6 +17,10 @@ VERIFIED_IDENTITY_KEY = "verified_identity"
 OTP_CHALLENGE_KEY = "otp_challenge"
 # Ties visitor-keyed PHI (history / UserProfile) to the OTP identity that produced it.
 PHI_OWNER_IDENTITY_KEY = "phi_owner_identity_id"
+# Wall-clock start of visitor-keyed PHI on this guest JWT (pre-OTP demographics
+# typed into chat, Redis history, UserProfile / ChatHistory). Without this,
+# ensure_visitor_phi_scope left unstamped PHI until the 300-minute guest token.
+VISITOR_PHI_STARTED_AT_KEY = "visitor_phi_started_at"
 # Ties MaximEyes-restored sessionMessagesList to the OTP identity that saved it.
 # Mere presence of a live OTP for this bot is not enough — a new OTP cycle on the
 # same guest JWT clears local PHI but leaves the backend transcript restorable.
@@ -30,6 +34,9 @@ OTP_SUCCESS = "One-Time Password (OTP) validated successfully."
 # Absolute max age for OTP ownership on a guest JWT (shared kiosk / family PC).
 # Independent of Redis hash TTL — other session writes must not extend OTP life.
 VERIFIED_IDENTITY_MAX_AGE_SECONDS = 30 * 60
+# Pre-OTP (and overall) visitor-keyed PHI must not last the full guest JWT life.
+# Shared kiosk: next user with the same token must not read prior typed PHI.
+VISITOR_PHI_MAX_AGE_SECONDS = VERIFIED_IDENTITY_MAX_AGE_SECONDS
 # Legacy shared id used by unauthenticated page loads — never mix with visitor OTP state.
 SHARED_BOOTSTRAP_SESSION_ID = "66af8813-cd41-4235-b9be-5712f6f96d6f"
 PAGE_BOOTSTRAP_PREFIX = "pagebootstrap:"
@@ -187,6 +194,7 @@ def clear_visitor_phi_state(session_id: Optional[str]) -> None:
         f"step_{session_id}",
         PHI_OWNER_IDENTITY_KEY,
         BACKEND_TRANSCRIPT_OWNER_KEY,
+        VISITOR_PHI_STARTED_AT_KEY,
     ):
         try:
             redis_delete(session_id, key)
@@ -209,6 +217,54 @@ def clear_visitor_phi_state(session_id: Optional[str]) -> None:
         pass
 
 
+def touch_visitor_phi_lifetime(session_id: Optional[str]) -> None:
+    """
+    Start the visitor-PHI lifetime clock on first write (pre-OTP or OTP).
+
+    Does not refresh on later writes — absolute max age from first PHI write.
+    """
+    if not session_id or is_page_bootstrap_session(session_id):
+        return
+    if redis_get(session_id, VISITOR_PHI_STARTED_AT_KEY) not in (None, ""):
+        return
+    redis_set(session_id, VISITOR_PHI_STARTED_AT_KEY, time.time())
+
+
+def _visitor_phi_present(session_id: str) -> bool:
+    if redis_get(session_id, f"history_{session_id}") not in (None, "", [], {}):
+        return True
+    if redis_get(session_id, f"user_message_{session_id}") not in (None, ""):
+        return True
+    try:
+        from chat_bot.models import ChatHistory, UserProfile
+
+        if UserProfile.objects.filter(session_id=session_id).exists():
+            return True
+        if ChatHistory.objects.filter(session_id=session_id).exists():
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _enforce_visitor_phi_max_age(session_id: str) -> None:
+    """Scrub visitor-keyed PHI once VISITOR_PHI_MAX_AGE_SECONDS elapses."""
+    started = redis_get(session_id, VISITOR_PHI_STARTED_AT_KEY)
+    if started in (None, ""):
+        # Legacy unstamped PHI — start the clock on first observe so it cannot
+        # last the full guest JWT; do not leave it unbounded.
+        if _visitor_phi_present(session_id):
+            redis_set(session_id, VISITOR_PHI_STARTED_AT_KEY, time.time())
+        return
+    try:
+        started_at = float(started)
+    except (TypeError, ValueError):
+        clear_visitor_phi_state(session_id)
+        return
+    if started_at <= 0 or (time.time() - started_at) > VISITOR_PHI_MAX_AGE_SECONDS:
+        clear_visitor_phi_state(session_id)
+
+
 def clear_verified_identity(session_id: Optional[str]) -> None:
     """End OTP ownership for this visitor (reset / end-chat / expiry)."""
     if not session_id or is_page_bootstrap_session(session_id):
@@ -225,17 +281,20 @@ def clear_verified_identity(session_id: Optional[str]) -> None:
 
 def ensure_visitor_phi_scope(session_id: Optional[str]) -> None:
     """
-    Before serving visitor-keyed chat/profile PHI, drop it if the OTP owner expired
-    or was replaced. Pre-OTP FAQ history (no phi owner stamp) is left alone.
+    Before serving visitor-keyed chat/profile PHI, drop it if:
+    - the absolute visitor-PHI lifetime elapsed (including pre-OTP, no owner stamp), or
+    - the OTP owner expired / was replaced.
     """
     if not session_id or is_page_bootstrap_session(session_id):
         return
+    _enforce_visitor_phi_max_age(session_id)
     owner = redis_get(session_id, PHI_OWNER_IDENTITY_KEY)
     identity = get_verified_identity(session_id)
     if owner in (None, ""):
         # Legacy: OTP still valid but stamp missing — bind now so expiry can scrub.
         if identity and identity.get("identity_id"):
             redis_set(session_id, PHI_OWNER_IDENTITY_KEY, str(identity["identity_id"]))
+            touch_visitor_phi_lifetime(session_id)
         return
     if not identity or str(identity.get("identity_id") or "") != str(owner):
         invalidate_backend_transcript_restore(session_id)
@@ -470,6 +529,8 @@ def store_otp_verified_identity(
         },
     )
     redis_set(session_id, PHI_OWNER_IDENTITY_KEY, identity_id)
+    # Fresh absolute PHI clock for this OTP cycle (clear wiped any prior stamp).
+    touch_visitor_phi_lifetime(session_id)
     clear_otp_challenge(session_id)
 
 

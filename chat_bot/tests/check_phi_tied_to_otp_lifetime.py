@@ -132,6 +132,43 @@ assert "clear_visitor_phi_state" in vp_src[
 ]
 assert "PHI_OWNER_IDENTITY_KEY" in vp_src
 assert "BACKEND_TRANSCRIPT_OWNER_KEY" in vp_src
+assert "VISITOR_PHI_STARTED_AT_KEY" in vp_src
+assert "VISITOR_PHI_MAX_AGE_SECONDS" in vp_src
+assert "touch_visitor_phi_lifetime" in vp_src
+assert "_enforce_visitor_phi_max_age" in vp_src
 assert "UserProfile" in vp_src and "ChatHistory" in vp_src
 
-print("OK: visitor PHI is tied to OTP identity lifetime")
+# Pre-OTP PHI (no owner stamp) must still expire — not the full guest JWT life.
+pre_sid = "visitor-pre-otp-phi"
+fake.set(pre_sid, f"history_{pre_sid}", [{"role": "user", "content": "My DOB is 01/01/1990"}])
+vp.touch_visitor_phi_lifetime(pre_sid)
+assert fake.get(pre_sid, vp.VISITOR_PHI_STARTED_AT_KEY) is not None
+# Within window — keep.
+vp.ensure_visitor_phi_scope(pre_sid)
+assert fake.get(pre_sid, f"history_{pre_sid}") is not None, "FAIL: scrubbed pre-OTP PHI too early"
+# Past max age — scrub even with no PHI_OWNER stamp.
+fake.set(
+    pre_sid,
+    vp.VISITOR_PHI_STARTED_AT_KEY,
+    time.time() - (vp.VISITOR_PHI_MAX_AGE_SECONDS + 10),
+)
+vp.ensure_visitor_phi_scope(pre_sid)
+assert fake.get(pre_sid, f"history_{pre_sid}") is None, (
+    "FAIL: pre-OTP history survived VISITOR_PHI_MAX_AGE_SECONDS"
+)
+assert fake.get(pre_sid, vp.VISITOR_PHI_STARTED_AT_KEY) is None
+
+# Legacy unstamped PHI gets a clock on first ensure (not left for guest JWT life).
+legacy = "visitor-legacy-unstamped"
+fake.set(legacy, f"history_{legacy}", [{"role": "user", "content": "name Pat"}])
+vp.ensure_visitor_phi_scope(legacy)
+assert fake.get(legacy, vp.VISITOR_PHI_STARTED_AT_KEY) is not None, (
+    "FAIL: unstamped pre-OTP PHI was not given a lifetime clock"
+)
+
+# update_chat_history must start the visitor-PHI clock.
+upd = views[views.find("def update_chat_history") : views.find("def update_chat_history") + 2000]
+assert "touch_visitor_phi_lifetime" in upd, "FAIL: update_chat_history never touches PHI lifetime"
+
+print("OK: visitor PHI is tied to OTP identity lifetime and pre-OTP max age")
+

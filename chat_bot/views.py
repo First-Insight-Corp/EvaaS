@@ -529,7 +529,10 @@ def get_chat_history_1(request, session_id):
 
 # Function to update chat history
 def update_chat_history(request, session_id, role, content):
-    from chat_bot.Helper.verified_patient import ensure_visitor_phi_scope
+    from chat_bot.Helper.verified_patient import (
+        ensure_visitor_phi_scope,
+        touch_visitor_phi_lifetime,
+    )
 
     ensure_visitor_phi_scope(session_id)
     try:
@@ -560,6 +563,8 @@ def update_chat_history(request, session_id, role, content):
     
     # request.session[f"history_{session_id}"] = history
     redis_set(session_id, f"history_{session_id}", history)
+    # Pre-OTP demographics in history must not outlive VISITOR_PHI_MAX_AGE_SECONDS.
+    touch_visitor_phi_lifetime(session_id)
 
     # request.session.modified = True  # Ensure changes are saved
     log_event(path, "Function call Completed : update_chat_history", 1383, session_id)
@@ -3270,6 +3275,9 @@ def chatbot_view(request):
         user=UserProfile.objects.filter(session_id=session_id)  
         if not user:
            UserProfile.objects.create(session_id=session_id)
+           from chat_bot.Helper.verified_patient import touch_visitor_phi_lifetime
+
+           touch_visitor_phi_lifetime(session_id)
            print('user_create',session_id)
 
         try:
@@ -3411,13 +3419,17 @@ def chatbot_view(request):
             log_event(path, "Normalization completed", 2502, session_id)
 
             # Update or create the user profile — session_id always from the visitor JWT.
+            from chat_bot.Helper.verified_patient import touch_visitor_phi_lifetime
+
             user_data = UserProfile.objects.filter(session_id=session_id)
             if user_data.exists():
                 if normalized_data:
                     user_data.update(**normalized_data)
+                    touch_visitor_phi_lifetime(session_id)
                 log_event(path, "User profile updated", 2510, session_id)
             else:
                 UserProfile.objects.create(session_id=session_id, **normalized_data)
+                touch_visitor_phi_lifetime(session_id)
                 log_event(path, "User profile created", 2512, session_id)
 
         except Exception as e:
