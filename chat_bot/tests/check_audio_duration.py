@@ -10,9 +10,11 @@ sys.path.insert(0, str(ROOT.parents[0]))
 
 from chat_bot.Helper.audio_limits import (  # noqa: E402
     MAX_AUDIO_DURATION_SECONDS,
+    MAX_TRANSCRIPT_INPUT_BYTES,
     _size_duration_floor,
     audio_duration_seconds,
     ensure_audio_duration_allowed,
+    prepare_audio_for_transcription,
 )
 
 
@@ -30,29 +32,36 @@ def _wav_bytes(seconds: float, rate: int = 8000) -> bytes:
 short = _wav_bytes(1.0)
 assert 0.9 <= audio_duration_seconds(short) <= 1.1
 ensure_audio_duration_allowed(short)
+clamped_short, dur_short = prepare_audio_for_transcription(short)
+assert clamped_short != short or dur_short <= 1.1
+assert clamped_short[:4] == b"RIFF"
 
+# Over-budget WAV must be truncated to the max, not forwarded whole.
 long = _wav_bytes(MAX_AUDIO_DURATION_SECONDS + 30)
-try:
-    ensure_audio_duration_allowed(long)
-    raise SystemExit("FAIL: over-duration audio accepted")
-except ValueError as exc:
-    assert "too long" in str(exc).lower()
+clamped_long, dur_long = prepare_audio_for_transcription(long)
+assert dur_long <= MAX_AUDIO_DURATION_SECONDS + 0.05, dur_long
+assert clamped_long != long
+assert len(clamped_long) < len(long)
 
 # Garbage must fail closed (cannot skip the duration gate).
 try:
-    audio_duration_seconds(b"not-audio" + b"\x00" * 100)
-    raise SystemExit("FAIL: unreadable audio returned a duration")
+    prepare_audio_for_transcription(b"not-audio" + b"\x00" * 100)
+    raise SystemExit("FAIL: unreadable audio was prepared for Groq")
 except ValueError:
     pass
 
 assert MAX_AUDIO_DURATION_SECONDS <= 300
+assert MAX_TRANSCRIPT_INPUT_BYTES <= int(
+    MAX_AUDIO_DURATION_SECONDS * 320_000 / 8.0
+) + 1
 
-# Size floor must reject multi-hour payloads even if headers claim a short clip.
-# At 320 kbps, ~4.6 MiB already exceeds 120s — use 5 MiB.
-big = b"\x00" * (5 * 1024 * 1024)
-assert _size_duration_floor(big) > MAX_AUDIO_DURATION_SECONDS
+# Size floor / input cap must reject multi-hour payloads.
+big = b"\x00" * (MAX_TRANSCRIPT_INPUT_BYTES + 1024)
+assert _size_duration_floor(big) > MAX_AUDIO_DURATION_SECONDS or len(big) > (
+    MAX_TRANSCRIPT_INPUT_BYTES
+)
 try:
-    ensure_audio_duration_allowed(big)
+    prepare_audio_for_transcription(big)
     raise SystemExit("FAIL: large blob accepted via missing/forged duration")
 except ValueError as exc:
     assert "too long" in str(exc).lower() or "unreadable" in str(exc).lower()
@@ -60,14 +69,6 @@ except ValueError as exc:
 
 def _fake_xing_short_mp3(claimed_frames: int = 50, real_frames: int = 5000) -> bytes:
     """CBR-ish MPEG1 Layer III frames with a forged Xing frame count."""
-    # 44100 Hz, 128 kbps, stereo, no padding → frame_len = 417
-    # header bits: sync+mpeg1+layer3+no_crc + bitrate 128 + 44100 + stereo
-    hdr = struct.pack(
-        ">I",
-        0xFFFB9000 | (0x9 << 12) | (0x0 << 10) | (0x0 << 9) | (0x0 << 6),
-    )
-    # Fix: build a known-good 128kbps 44.1k stereo frame header.
-    # 0xFFFB9100 is a common pattern: MPEG1 Layer3 128kbps 44100 joint-stereo.
     hdr = bytes.fromhex("fffb9004")
     frame_len = 417
     side = 32  # MPEG1 stereo side info
@@ -80,7 +81,6 @@ def _fake_xing_short_mp3(claimed_frames: int = 50, real_frames: int = 5000) -> b
 
     body = bytearray()
     body.extend(xing)
-    # Additional frames so a bitstream walk sees far more than claimed_frames.
     blank = bytearray(frame_len)
     blank[0:4] = hdr
     for _ in range(real_frames - 1):
@@ -88,54 +88,52 @@ def _fake_xing_short_mp3(claimed_frames: int = 50, real_frames: int = 5000) -> b
     return bytes(body)
 
 
-# Forged Xing must not understate duration below the real frame walk.
+# Long MP3 must be trimmed before Groq — never the original forged container.
 forged = _fake_xing_short_mp3(claimed_frames=40, real_frames=6000)
-# 6000 frames * 1152 / 44100 ≈ 156.7s > 120s
-dur = audio_duration_seconds(forged)
-assert dur > MAX_AUDIO_DURATION_SECONDS, (
-    f"FAIL: Xing understatement still trusted (got {dur:.1f}s)"
-)
-try:
-    ensure_audio_duration_allowed(forged)
-    raise SystemExit("FAIL: Xing-forged long MP3 accepted")
-except ValueError as exc:
-    assert "too long" in str(exc).lower()
+# Keep under input byte cap for the clamp path.
+if len(forged) > MAX_TRANSCRIPT_INPUT_BYTES:
+    forged = forged[:MAX_TRANSCRIPT_INPUT_BYTES]
+    # Re-align to frame boundary after the first header.
+    forged = forged[: len(forged) - (len(forged) % 417)]
+clamped_mp3, dur_mp3 = prepare_audio_for_transcription(forged)
+assert clamped_mp3 != forged, "FAIL: original attacker MP3 forwarded to Groq"
+assert dur_mp3 <= MAX_AUDIO_DURATION_SECONDS + 0.05, dur_mp3
+assert len(clamped_mp3) < len(forged)
 
-# Source: must not return Xing/Info or mvhd/WebM Duration as the duration authority.
-limits = (ROOT / "Helper" / "audio_limits.py").read_text(encoding="utf-8", errors="replace")
-# Strip comments for assertion noise.
+# MP4/WebM must fail closed — we cannot bound Groq's bill without a clamp.
+fake_mp4 = b"\x00\x00\x00\x18ftypisom" + b"\x00" * 1000
+try:
+    prepare_audio_for_transcription(fake_mp4)
+    raise SystemExit("FAIL: unclamped MP4 prepared for Groq")
+except ValueError:
+    pass
+
+# Source guarantees.
+limits = (ROOT / "Helper" / "audio_limits.py").read_text(
+    encoding="utf-8", errors="replace"
+)
 code = "\n".join(
     line for line in limits.splitlines() if not line.lstrip().startswith("#")
 )
-mp3_fn = code[code.find("def _mp3_duration") : code.find("def _wav_duration")]
-assert 'b"Xing"' not in mp3_fn and "b'Xing'" not in mp3_fn, (
-    "FAIL: MP3 duration still parses Xing tags"
-)
-assert 'b"Info"' not in mp3_fn and "b'Info'" not in mp3_fn, (
-    "FAIL: MP3 duration still parses Info tags"
-)
-assert "_mp4_duration_from_stts" in code
-stts_fn = code[
-    code.find("def _mp4_duration_from_stts") : code.find("def _webm_duration")
-]
-assert 'b"mvhd"' not in stts_fn and "b'mvhd'" not in stts_fn, (
-    "FAIL: MP4 duration still trusts mvhd"
-)
-assert 'b"stts"' in stts_fn
-webm_fn = code[code.find("def _webm_duration") : code.find("def audio_duration_seconds")]
-assert "0x4489" not in webm_fn and "\\x44\\x89" not in webm_fn, (
-    "FAIL: WebM still reads Info.Duration tag"
-)
-assert "_size_duration_floor" in code
-assert "max(parsed,floor)" in code.replace(" ", "")
+assert "def prepare_audio_for_transcription" in code
+assert "def _clamp_wav" in code
+assert "def _clamp_mp3" in code
+assert 'b"Xing"' not in code[code.find("def _clamp_mp3") : code.find("def _parse_wav_pcm")]
+assert "MAX_TRANSCRIPT_INPUT_BYTES" in code
 
-src = (ROOT / "transcribe" / "transcribe.py").read_text(encoding="utf-8", errors="replace")
-assert "ensure_audio_duration_allowed" in src
-assert src.find("ensure_audio_duration_allowed") < src.find(
-    "transcriptions.create"
-) or src.find("ensure_audio_duration_allowed") < src.find("client.audio")
+src = (ROOT / "transcribe" / "transcribe.py").read_text(
+    encoding="utf-8", errors="replace"
+)
+assert "prepare_audio_for_transcription" in src
+assert "ensure_audio_duration_allowed" not in src or src.find(
+    "prepare_audio_for_transcription"
+) < src.find("transcriptions.create")
+assert src.find("prepare_audio_for_transcription") < src.find("transcriptions.create")
+# Must write clamped bytes, not the download buffer under the old name alone.
+assert "raw_audio" in src
+assert "audio_bytes, " in src.replace(" ", "") or "audio_bytes,_" in src.replace(" ", "")
 
 print(
-    f"OK: audio duration gated at {MAX_AUDIO_DURATION_SECONDS:.0f}s "
-    f"without trusting container tags (size floor + bitstream)"
+    f"OK: Groq only receives duration-clamped WAV/MP3 "
+    f"(max {MAX_AUDIO_DURATION_SECONDS:.0f}s); original container never forwarded"
 )

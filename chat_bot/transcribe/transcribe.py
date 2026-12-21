@@ -9,7 +9,7 @@ from rest_framework.permissions import IsAuthenticated
 from groq import Groq
 
 from dotenv import load_dotenv
-from chat_bot.Helper.audio_limits import ensure_audio_duration_allowed
+from chat_bot.Helper.audio_limits import prepare_audio_for_transcription
 from chat_bot.Helper.url_fetch_limits import (
     download_limited,
     transcript_acquire,
@@ -54,9 +54,9 @@ def generate_transcript(request):
             return JsonResponse({"error": "No audio link provided"}, status=400)
 
         try:
-            audio_bytes = download_limited(audio_link)
-            # Duration drives Groq cost/quota — size + rate caps alone are insufficient.
-            ensure_audio_duration_allowed(audio_bytes)
+            raw_audio = download_limited(audio_link)
+            # Never send the caller blob to Groq — rebuild a duration-capped file.
+            audio_bytes, _duration = prepare_audio_for_transcription(raw_audio)
         except ValueError as e:
             return JsonResponse({"error": str(e)}, status=400)
         except Exception:
@@ -67,7 +67,9 @@ def generate_transcript(request):
         os.makedirs(folder_path, exist_ok=True)
 
         # Unique path per request — avoid clobbering concurrent uploads.
-        fd, file_path = tempfile.mkstemp(suffix=".mp3", dir=folder_path)
+        # Clamped output is WAV (PCM) or trimmed MP3.
+        suffix = ".wav" if audio_bytes[:4] == b"RIFF" else ".mp3"
+        fd, file_path = tempfile.mkstemp(suffix=suffix, dir=folder_path)
         os.close(fd)
         with open(file_path, "wb") as f:
             f.write(audio_bytes)

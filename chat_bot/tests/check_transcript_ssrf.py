@@ -108,7 +108,7 @@ assert "IsAuthenticated" in src
 assert "download_limited" in src
 assert "transcript_acquire" in src
 assert "transcript_release" in src
-assert "ensure_audio_duration_allowed" in src
+assert "prepare_audio_for_transcription" in src
 assert "request=request" in src
 assert "429" in src
 assert "requests.get(audio_link" not in src
